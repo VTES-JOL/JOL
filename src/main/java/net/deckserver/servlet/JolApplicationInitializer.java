@@ -1,6 +1,7 @@
 package net.deckserver.servlet;
 
 import net.deckserver.jobs.GameCleanUp;
+import net.deckserver.jobs.KpiSnapshotJob;
 import net.deckserver.jobs.PublicGameBuilder;
 import net.deckserver.jobs.RegistrationReconciliation;
 import net.deckserver.jobs.TournamentJob;
@@ -25,6 +26,9 @@ public class JolApplicationInitializer implements ServletContextListener {
 
     private static final Logger logger = LoggerFactory.getLogger(JolApplicationInitializer.class);
     private static final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    // The KPI snapshot takes several seconds to build, so it gets its own thread rather than delaying the jobs above
+    private static final ScheduledExecutorService statsScheduler = Executors.newSingleThreadScheduledExecutor();
+    private static final long KPI_REFRESH_MINUTES = 15;
 
     @Override
     public void contextInitialized(ServletContextEvent sce) {
@@ -35,6 +39,8 @@ public class JolApplicationInitializer implements ServletContextListener {
         scheduler.scheduleAtFixedRate(RefreshTokenService::cleanupExpired, 5, 1440, TimeUnit.MINUTES);
         scheduler.schedule(new RegistrationReconciliation(), 0, TimeUnit.SECONDS);
         scheduler.schedule(new TournamentStatusReconciliation(), 0, TimeUnit.SECONDS);
+        // Fixed delay, so a slow build never overlaps the next one
+        statsScheduler.scheduleWithFixedDelay(new KpiSnapshotJob(), 0, KPI_REFRESH_MINUTES, TimeUnit.MINUTES);
     }
 
     @Override
@@ -56,6 +62,7 @@ public class JolApplicationInitializer implements ServletContextListener {
         TournamentService.getInstance().shutdown();
 
         scheduler.shutdown();
+        statsScheduler.shutdownNow();
 
     }
 }

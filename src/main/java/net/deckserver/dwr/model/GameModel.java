@@ -51,8 +51,19 @@ public class GameModel implements Comparable<GameModel> {
         if (!getPlayers().contains(player) && !isJudge) {
             return "Not authorized";
         }
+        // The commands log is routed to <game>.log by this key, so set it before anything is logged
+        ThreadContext.put("DYNAMIC_LOG", name);
+        try {
+            return doSubmit(player, phase, command, chat, ping, isJudge);
+        } finally {
+            ThreadContext.remove("DYNAMIC_LOG");
+        }
+    }
+
+    private String doSubmit(String player, String phase, String command, String chat, String ping, boolean isJudge) {
         JolGame game = GameService.getGameByName(name);
         StringBuilder status = new StringBuilder();
+        boolean didPing = false;
         if (player != null) {
             boolean stateChanged = false;
             boolean phaseChanged = false;
@@ -60,7 +71,11 @@ public class GameModel implements Comparable<GameModel> {
             boolean turnChanged = false;
             if (ping != null) {
                 boolean pingSuccessful = JolAdmin.pingPlayer(ping, name);
-                if (!pingSuccessful) {
+                if (pingSuccessful) {
+                    didPing = true;
+                    COMMANDS.info("[{}] {}", player, "ping " + ping);
+                } else {
+                    COMMANDS.error("[{}] {}", player, "ping " + ping);
                     status.append("Player is already pinged");
                 }
             }
@@ -82,7 +97,6 @@ public class GameModel implements Comparable<GameModel> {
                 if (command != null) {
                     didCommand = true;
                     String[] commands = command.split(";");
-                    ThreadContext.put("DYNAMIC_LOG", name);
                     for (String cmd : commands) {
                         try {
                             commander.doCommand(player, cmd);
@@ -95,8 +109,11 @@ public class GameModel implements Comparable<GameModel> {
                     stateChanged = true;
                 }
                 OffsetDateTime timestamp = OffsetDateTime.now();
-                METRICS.info(new ObjectArrayMessage(timestamp.getYear(), timestamp.getMonthValue(), timestamp.getDayOfMonth(), timestamp.getHour(), player, game.getName(), didCommand, didChat));
+                METRICS.info(new ObjectArrayMessage(timestamp.getYear(), timestamp.getMonthValue(), timestamp.getDayOfMonth(), timestamp.getHour(), player, game.getName(), didCommand, didChat, didPing));
                 JolAdmin.clearPing(player, name);
+            } else if(didPing) {
+                OffsetDateTime timestamp = OffsetDateTime.now();
+                METRICS.info(new ObjectArrayMessage(timestamp.getYear(), timestamp.getMonthValue(), timestamp.getDayOfMonth(), timestamp.getHour(), player, game.getName(), false, false, didPing));
             }
             if (stateChanged || phaseChanged || chatChanged) {
                 JolAdmin.saveGameState(game);

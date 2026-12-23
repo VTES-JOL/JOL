@@ -7,7 +7,6 @@ import com.google.common.collect.Table;
 import net.deckserver.game.enums.DeckFormat;
 import net.deckserver.game.validators.ValidatorFactory;
 import net.deckserver.storage.json.deck.CardCount;
-import net.deckserver.storage.json.deck.Crypt;
 import net.deckserver.storage.json.deck.ExtendedDeck;
 import net.deckserver.storage.json.system.DeckInfo;
 import org.slf4j.Logger;
@@ -158,6 +157,10 @@ public class DeckService extends PersistedService {
 
     public static PersistedService getInstance() {
         return INSTANCE;
+    }
+
+    public static List<ExtendedDeck> getDecks() {
+        return INSTANCE.decks.values().stream().map(DeckInfo::getDeckId).map(DeckService::getDeck).toList();
     }
 
     private void upgrade() {
