@@ -45,7 +45,7 @@ function loadJolChart(data) {
 let jolActions;
 
 function loadJolActionChart(data) {
-    const hours = Object.keys(data);
+    const hours = Object.keys(data).map(hour => `${hour}:00`);
     const stats = Object.values(data);
 
     if (jolActions) {
@@ -154,6 +154,9 @@ function loadPersonalChart(data) {
     });
 }
 
+// One chart per canvas: Chart.js refuses to draw on a canvas that still holds a chart
+const pieCharts = {};
+
 function createPieChart(canvasId, stats, valueKey, title, onlyTop) {
     const entries = Object.entries(stats)
         .map(([nation, data]) => ({
@@ -166,7 +169,11 @@ function createPieChart(canvasId, stats, valueKey, title, onlyTop) {
         entries.splice(10);
     }
 
-    new Chart(document.getElementById(canvasId), {
+    if (pieCharts[canvasId]) {
+        pieCharts[canvasId].destroy();
+    }
+
+    pieCharts[canvasId] = new Chart(document.getElementById(canvasId), {
         type: 'pie',
 
         data: {

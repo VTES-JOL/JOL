@@ -55,15 +55,16 @@ public class StatisticsResource {
     @POST
     @Path("/jol/hour")
     public Map<String, Long> getActivityPerHour(StatsRequest body) {
-        //action per hours
-        return MetricsService.loadMetrics().stream()
+        // Activity by hour of day (UTC); every hour is present, zero-padded so the keys sort in order
+        Map<String, Long> perHour = new TreeMap<>();
+        for (int hour = 0; hour < 24; hour++) {
+            perHour.put(String.format("%02d", hour), 0L);
+        }
+        MetricsService.loadMetrics().stream()
                 .filter(game -> StatisticsService.isInDateRange(game.timestamp().toLocalDate(), body))
                 .filter(game -> !body.isTourney() || StatisticsService.isTournamentGame(game.gameName()))
-                .collect(Collectors.groupingBy(
-                        m -> m.timestamp().toLocalDate().toString(),
-                        TreeMap::new,
-                        Collectors.counting()
-                ));
+                .forEach(m -> perHour.merge(String.format("%02d", m.timestamp().getHour()), 1L, Long::sum));
+        return perHour;
     }
     @POST
     @Path("/jol/clans")
@@ -143,12 +144,14 @@ public class StatisticsResource {
         return StatisticsService.getPlayerReaction(body, MetricsService.loadCommands()).stream()
                 .filter(Objects::nonNull)
                 .collect(Collectors.groupingBy(
-                        StatisticsService.Reaction::fromPlayer,
+                        // Credit the reaction time to the player who reacted
+                        StatisticsService.Reaction::targetPlayer,
                         Collectors.collectingAndThen(
                                 Collectors.averagingLong(
                                         r -> StatisticsService.parseReactionTime(r.reactionTime())
                                 ),
-                                avg -> StatisticsService.formatDuration(avg)
+                                // parseReactionTime gives seconds; formatDuration expects minutes
+                                avgSeconds -> StatisticsService.formatDuration(avgSeconds / 60)
                         )
                 ));
     }

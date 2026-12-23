@@ -27,9 +27,42 @@ public class MetricsService {
     private static final Path METRICS_PERSISTENCE_PATH = DataPaths.path("metrics");
     private static final Path COMMAND_PERSISTENCE_PATH = DataPaths.path("commands");
 
+    private static final DateTimeFormatter COMMAND_TIMESTAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss,SSS");
+    private static final String CLEAR_PING = "clear Ping";
+    private static final Pattern COMMAND_LINE = Pattern.compile("^(\\S+)\\s+(\\S+)\\s+\\[(.*?)\\]\\s+(.*)$");
+
     private static final Logger logger = LoggerFactory.getLogger(MetricsService.class);
 
+    // The KPI tab is built from every metrics log and deck file, which takes seconds on production data.
+    // KpiSnapshotJob rebuilds it in the background; requests only look up the latest snapshot.
+    private static final Object SNAPSHOT_LOCK = new Object();
+    private static volatile KpiSnapshot snapshot;
+
     public static JolFacts getStats(String forPlayer) {
+        KpiSnapshot current = snapshot;
+        if (current == null) {
+            // Nothing built yet (e.g. just after startup): build it now rather than showing an empty page
+            synchronized (SNAPSHOT_LOCK) {
+                if (snapshot == null) {
+                    snapshot = buildSnapshot();
+                }
+                current = snapshot;
+            }
+        }
+        return current.forPlayer(forPlayer);
+    }
+
+    public static void refreshSnapshot() {
+        long start = System.currentTimeMillis();
+        // Built under the lock so a first request at startup waits for this build instead of starting a second one;
+        // once a snapshot exists, requests read it without taking the lock
+        synchronized (SNAPSHOT_LOCK) {
+            snapshot = buildSnapshot();
+        }
+        logger.info("Rebuilt KPI snapshot in {} ms", System.currentTimeMillis() - start);
+    }
+
+    static KpiSnapshot buildSnapshot() {
         Set<String> allGames = JolAdmin.getGameNames();
         Set<String> allActiveGames = allGames.stream().filter(JolAdmin::isActive).collect(Collectors.toSet());
         //Number of all active Games
@@ -82,7 +115,7 @@ public class MetricsService {
                 ? (activeTourLastMonth == 0 ? "0.0%" : "100.0%")
                 : String.format(
                 "%+.1f%%",
-                ((double) tournamentGames - activeTourBefore)
+                ((double) activeTourLastMonth - activeTourBefore)
                         / activeTourBefore * 100
         );
         String activeTourChangeBefore = activeTourBeforeThree == 0
@@ -99,7 +132,10 @@ public class MetricsService {
         long pastTournament = histories.stream()
                 .filter(game -> isTournamentGame(game))
                 .count();
-        List<ExtendedDeck> allDecks = DeckService.getDecks();
+        // getDeck returns an empty ExtendedDeck when the deck file is missing; leave those out
+        List<ExtendedDeck> allDecks = DeckService.getDecks().stream()
+                .filter(deck -> deck != null && deck.getDeck() != null)
+                .toList();
         //Number of all decks ever created
         long deckCount = allDecks.size();
 
@@ -135,8 +171,7 @@ public class MetricsService {
                 ));
         //Player and Count of Active Tournament Games
         Map<String, Long> tournamentsByPlayer = allGamesSummary.stream()
-                .filter(game -> game.getName().contains("Final Table") ||
-                        Pattern.compile("Round\\s+\\d+\\s*-\\s*Table\\s+\\d+").matcher(game.getName()).find())
+                .filter(game -> StatisticsService.isTournamentGame(game.getName()))
                 .flatMap(game -> game.getPlayers().stream())
                 .collect(Collectors.groupingBy(
                         Function.identity(),
@@ -174,8 +209,14 @@ public class MetricsService {
         //Days and Hours
         Map<String, Long> peakActivityDays = getTopActivity(metrics, m -> m.timestamp().toLocalDate().toString(), 10);
         Map<String, Long> peakActivityHours = getTopActivity(metrics, m -> String.valueOf(m.timestamp().getHour()), 10);
-        //PLAYER
-        PlayerActivityOverviewDto playerActivity = getPlayerActivity(metrics, forPlayer);
+        //PLAYER: every player's activity and similar players, so a request needs no metrics
+        Map<String, List<PlayerMetricDto>> metricsByPlayer = metrics.stream()
+                .collect(Collectors.groupingBy(PlayerMetricDto::playerName));
+        Map<String, PlayerActivityOverviewDto> activityByPlayer = new HashMap<>();
+        metricsByPlayer.forEach((name, playerMetrics) -> activityByPlayer.put(name, buildPlayerActivity(name, playerMetrics)));
+        Map<String, Set<LocalDateTime>> activeHoursByPlayer = activeHoursByPlayer(metrics);
+        Map<String, List<PlayerSimilarity>> similarByPlayer = new HashMap<>();
+        activeHoursByPlayer.keySet().forEach(name -> similarByPlayer.put(name, findSimilarPlayers(activeHoursByPlayer, name)));
         List<ChatCommandRatioDto> chatCommandRatioDto = getTopChatCommandRatios(metrics);
 
         //Top 3
@@ -189,14 +230,7 @@ public class MetricsService {
         List<Map.Entry<String, Long>> top3NationsLast = StatisticsService.getTop3(histories, YearMonth.now().minusMonths(1), result -> StatisticsService.getCountryCode(result));
         List<Map.Entry<String, Long>> top3PNationsBeforeLast = StatisticsService.getTop3(histories, YearMonth.now().minusMonths(2), result -> StatisticsService.getCountryCode(result));
 
-        //Similar Sessions
-        List<PlayerSimilarity> similarPlayers = findSimilarPlayers(metrics, forPlayer);
-        //PlayerReactivity per game each action opens a window for an reaction
-        List<PlayerReactivity> reactions = findReactivity(metrics, null);
-        //filter chat metrics
-        List<PlayerChatReactivity> chatReactions = findChatReactivity(metrics, null);
-
-        return new JolFacts(
+        JolFacts siteFacts = new JolFacts(
                 List.of(activeGames, activeLastMonth, activeBeforeLast),
                 List.of(activeChangeMonth, activeChangeLast, activeChangeBefore),
                 List.of(tournamentGames, activeTourLastMonth, activeTourBefore),
@@ -215,14 +249,29 @@ public class MetricsService {
                 overallOverviewDto,
                 peakActivityDays,
                 peakActivityHours,
-                playerActivity,
+                null,
                 chatCommandRatioDto,
                 List.of(top3PlayersCurrent, top3PlayersLast, top3PlayersBeforeLast),
                 List.of(top3DecksCurrent, top3DecksLast, top3DecksBeforeLast),
                 List.of(top3NationsCurrent, top3NationsLast, top3PNationsBeforeLast),
-                similarPlayers,
-                reactions,
-                chatReactions);
+                List.of(),
+                OffsetDateTime.now(ZoneOffset.UTC).toString());
+        return new KpiSnapshot(siteFacts, Map.copyOf(activityByPlayer), Map.copyOf(similarByPlayer));
+    }
+
+    record KpiSnapshot(
+            JolFacts siteFacts,
+            Map<String, PlayerActivityOverviewDto> activityByPlayer,
+            Map<String, List<PlayerSimilarity>> similarByPlayer) {
+
+        JolFacts forPlayer(String playerName) {
+            PlayerActivityOverviewDto activity = playerName == null ? null : activityByPlayer.get(playerName);
+            if (activity == null) {
+                activity = new PlayerActivityOverviewDto(playerName, 0, 0, 0, 0, 0.0, Map.of(), Map.of());
+            }
+            List<PlayerSimilarity> similar = playerName == null ? List.of() : similarByPlayer.getOrDefault(playerName, List.of());
+            return siteFacts.withPlayer(activity, similar);
+        }
     }
 
 
@@ -257,72 +306,78 @@ public class MetricsService {
             return Files.readAllLines(file).stream()
                     .map(String::trim)
                     .filter(line -> !line.isEmpty())
-                    .map(line -> {
-                        String[] values = splitCsvLine(line);
-
-                        int year = Integer.parseInt(values[0]);
-                        int month = Integer.parseInt(values[1]);
-                        int day = Integer.parseInt(values[2]);
-                        int hour = Integer.parseInt(values[3]);
-
-                        OffsetDateTime timestamp = OffsetDateTime.of(
-                                year,
-                                month,
-                                day,
-                                hour,
-                                0,
-                                0,
-                                0,
-                                ZoneOffset.UTC
-                        );
-
-                        return new PlayerMetricDto(
-                                timestamp,
-                                values[4].replace("\"", ""),
-                                values[5].replace("\"", ""),
-                                Boolean.parseBoolean(values[6].replace("\"", "")),
-                                Boolean.parseBoolean(values[7].replace("\"", "")),
-                                Boolean.parseBoolean(values.length > 8 ? values[8].replace("\"", "") : null)
-                        );
-                    })
+                    .map(line -> parseMetricLine(file, line))
+                    .filter(Objects::nonNull)
                     .toList();
-
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
+    // A truncated or otherwise malformed line is logged and skipped, so one bad line cannot break every metrics endpoint
+    private static PlayerMetricDto parseMetricLine(Path file, String line) {
+        String[] values = splitCsvLine(line);
+        if (values.length < 8) {
+            logger.warn("Skipping malformed metrics line in {}: {}", file, line);
+            return null;
+        }
+        try {
+            OffsetDateTime timestamp = OffsetDateTime.of(
+                    Integer.parseInt(values[0]),
+                    Integer.parseInt(values[1]),
+                    Integer.parseInt(values[2]),
+                    Integer.parseInt(values[3]),
+                    0,
+                    0,
+                    0,
+                    ZoneOffset.UTC
+            );
+            return new PlayerMetricDto(
+                    timestamp,
+                    values[4].replace("\"", ""),
+                    values[5].replace("\"", ""),
+                    Boolean.parseBoolean(values[6].replace("\"", "")),
+                    Boolean.parseBoolean(values[7].replace("\"", "")),
+                    Boolean.parseBoolean(values.length > 8 ? values[8].replace("\"", "") : null)
+            );
+        } catch (RuntimeException e) {
+            logger.warn("Skipping malformed metrics line in {}: {}", file, line);
+            return null;
+        }
+    }
+
     public static List<CommandMetricDto> readCommands(Path file) {
+        String fileName = file.getFileName().toString();
+        String game = fileName.lastIndexOf('.') > 0 ? fileName.substring(0, fileName.lastIndexOf('.')) : fileName;
         try {
             return Files.readAllLines(file).stream()
                     .map(String::trim)
                     .filter(line -> !line.isEmpty())
-                    .map(line -> {
-                        Pattern pattern = Pattern.compile(
-                                "^(\\S+)\\s+(\\S+)\\s+\\[(.*?)\\]\\s+(.*)$"
-                        );
-
-                        Matcher matcher = pattern.matcher(line);
-                        if (matcher.matches()) {
-                            String time = matcher.group(1);
-                            String status = matcher.group(2);
-                            String player = matcher.group(3);
-                            String game = file.getFileName().toString();
-                            String command = matcher.group(4);
-
-                            return new CommandMetricDto(
-                                    LocalDateTime.parse(time, DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss,SSS")).atOffset(ZoneOffset.UTC),
-                                    status,
-                                    player,
-                                    game.lastIndexOf('.') > 0 ? game.substring(0, game.lastIndexOf('.')) : game,
-                                    command);
-                        }
-                        return null;
-                    })
+                    .map(line -> parseCommandLine(file, game, line))
+                    .filter(Objects::nonNull)
                     .toList();
-
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    // Lines that do not match the log layout (e.g. continuation lines) are skipped
+    private static CommandMetricDto parseCommandLine(Path file, String game, String line) {
+        Matcher matcher = COMMAND_LINE.matcher(line);
+        // "clear Ping" was logged on every submit by older builds; it is not a player command
+        if (!matcher.matches() || CLEAR_PING.equals(matcher.group(4).trim())) {
+            return null;
+        }
+        try {
+            return new CommandMetricDto(
+                    LocalDateTime.parse(matcher.group(1), COMMAND_TIMESTAMP).atOffset(ZoneOffset.UTC),
+                    matcher.group(2),
+                    matcher.group(3),
+                    game,
+                    matcher.group(4));
+        } catch (RuntimeException e) {
+            logger.warn("Skipping malformed command line in {}: {}", file, line);
+            return null;
         }
     }
 
@@ -339,23 +394,21 @@ public class MetricsService {
     }
 
     private static boolean isTournamentGame(GameHistory game) {
-        return game.getName().contains("Final Table") ||
-                Pattern.compile("Round\\s+\\d+\\s*-\\s*Table\\s+\\d+").matcher(game.getName()).find();
+        return StatisticsService.isTournamentGame(game);
     }
 
+    // Games that were running at some point during the given month: started before it ended, and ended after it began
     private static long getAllActiveGamesLastMonth(Collection<GameHistory> games, YearMonth month) {
-        Instant startOfLastMonth = month.atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant();
-
-        Instant startOfCurrentMonth = YearMonth.now().atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+        Instant monthStart = month.atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+        Instant monthEnd = month.plusMonths(1).atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant();
 
         return games.stream()
                 .filter(game -> {
                     Instant started = Instant.parse(game.getStarted());
                     Instant ended = Instant.parse(game.getEnded());
 
-                    return started.isBefore(startOfCurrentMonth)
-                            && !ended.isBefore(startOfLastMonth)
-                            && ended.isBefore(startOfCurrentMonth);
+                    return started.isBefore(monthEnd)
+                            && !ended.isBefore(monthStart);
                 })
                 .count();
     }
@@ -580,6 +633,10 @@ public class MetricsService {
         List<PlayerMetricDto> playerMetrics = metrics.stream()
                 .filter(m -> m.playerName().equals(playerName))
                 .toList();
+        return buildPlayerActivity(playerName, playerMetrics);
+    }
+
+    private static PlayerActivityOverviewDto buildPlayerActivity(String playerName, List<PlayerMetricDto> playerMetrics) {
         long totalActivity = playerMetrics.size();
         long totalChat = playerMetrics.stream().filter(PlayerMetricDto::didChat).count();
         long totalCmd = playerMetrics.stream().filter(PlayerMetricDto::didCommand).count();
@@ -674,20 +731,25 @@ public class MetricsService {
     }
 
     public static List<PlayerSimilarity> findSimilarPlayers(List<PlayerMetricDto> metrics, String yourPlayerName) {
-        Map<String, Set<LocalDateTime>> activeHoursByPlayer =
-                metrics.stream()
-                        .collect(Collectors.groupingBy(
-                                PlayerMetricDto::playerName,
-                                Collectors.mapping(
-                                        m -> m.timestamp()
-                                                .withMinute(0)
-                                                .withSecond(0)
-                                                .withNano(0)
-                                                .toLocalDateTime(),
-                                        Collectors.toSet()
-                                )
-                        ));
+        return findSimilarPlayers(activeHoursByPlayer(metrics), yourPlayerName);
+    }
 
+    private static Map<String, Set<LocalDateTime>> activeHoursByPlayer(List<PlayerMetricDto> metrics) {
+        return metrics.stream()
+                .collect(Collectors.groupingBy(
+                        PlayerMetricDto::playerName,
+                        Collectors.mapping(
+                                m -> m.timestamp()
+                                        .withMinute(0)
+                                        .withSecond(0)
+                                        .withNano(0)
+                                        .toLocalDateTime(),
+                                Collectors.toSet()
+                        )
+                ));
+    }
+
+    private static List<PlayerSimilarity> findSimilarPlayers(Map<String, Set<LocalDateTime>> activeHoursByPlayer, String yourPlayerName) {
         Set<LocalDateTime> yourHours =
                 activeHoursByPlayer.getOrDefault(
                         yourPlayerName,
@@ -705,19 +767,17 @@ public class MetricsService {
 
             Set<LocalDateTime> theirHours = entry.getValue();
 
-            Set<LocalDateTime> shared = new HashSet<>(yourHours);
-            shared.retainAll(theirHours);
-
-            Set<LocalDateTime> union = new HashSet<>(yourHours);
-            union.addAll(theirHours);
-
-            int sharedHours = shared.size();
+            // Count shared hours by walking the smaller set; union size follows from the two sizes
+            Set<LocalDateTime> smaller = yourHours.size() <= theirHours.size() ? yourHours : theirHours;
+            Set<LocalDateTime> larger = smaller == yourHours ? theirHours : yourHours;
+            int sharedHours = (int) smaller.stream().filter(larger::contains).count();
             int yourActiveHours = yourHours.size();
             int theirActiveHours = theirHours.size();
+            int unionSize = yourActiveHours + theirActiveHours - sharedHours;
 
-            double jaccardScore = union.isEmpty()
+            double jaccardScore = unionSize == 0
                     ? 0.0
-                    : (double) sharedHours / union.size();
+                    : (double) sharedHours / unionSize;
 
             double yourOverlapScore = yourActiveHours == 0
                     ? 0.0
@@ -1045,8 +1105,15 @@ public class MetricsService {
             List<List<Map.Entry<String, Long>>> top3DecksByWins,
             List<List<Map.Entry<String, Long>>> top3NationsByWins,
             List<PlayerSimilarity> similarPlayers,
-            List<PlayerReactivity> reactions,
-            List<PlayerChatReactivity> chatReactions) {
+            String generatedAt) {
+
+        JolFacts withPlayer(PlayerActivityOverviewDto activity, List<PlayerSimilarity> similar) {
+            return new JolFacts(activeGames, activeChangeMonth, tournamentGames, activeTourChangeMonth,
+                    pastGames, pastTournament, decks, gamesByPlayer, pastByPlayer, tournamentsByPlayer,
+                    pastTournamentByPlayer, oustedByPlayer, decksByPlayer, nationsByPlayer, monthlyActivity,
+                    overallOverviewDto, peakActivityDays, peakActivityHours, activity, chatCommandRatioDto,
+                    top3PlayersByWins, top3DecksByWins, top3NationsByWins, similar, generatedAt);
+        }
     }
 
     public record MonthlyActivityDto(

@@ -3,6 +3,7 @@
     <span>Loading...</span>
 </div>
 <div id = "kpiContainer" class="overflow-auto pb-3" style="height:78vh;">
+    <div class="px-3 pt-2 small text-body-secondary text-end" id="kpiGeneratedAt"></div>
     <div class="row g-4 p-3">
         <!-- CURRENT MONTH -->
         <div class="col-12 col-md-4">

@@ -1,6 +1,7 @@
 package net.deckserver.services;
 
 import net.deckserver.rest.StatisticsResource;
+import net.deckserver.storage.json.system.DeckInfo;
 import net.deckserver.storage.json.system.GameHistory;
 import net.deckserver.storage.json.system.PlayerResult;
 import org.apache.commons.lang3.StringUtils;
@@ -49,7 +50,16 @@ public class StatisticsService {
     }
 
     public static List<Reaction> getPingReaction(StatisticsResource.StatsRequest body, List<MetricsService.CommandMetricDto> commandMetricDtos) {
-        List<MetricsService.CommandMetricDto> commands = MetricsService.loadCommands();
+        List<MetricsService.CommandMetricDto> commands = commandMetricDtos.stream()
+                .filter(Objects::nonNull)
+                .filter(c -> Objects.equals(c.status(), "INFO"))
+                .toList();
+        // Every successful command per game and player, oldest first, to find the first response after a ping
+        Map<String, Map<String, List<MetricsService.CommandMetricDto>>> byGameAndPlayer = commands.stream()
+                .sorted(Comparator.comparing(MetricsService.CommandMetricDto::timestamp))
+                .collect(Collectors.groupingBy(
+                        MetricsService.CommandMetricDto::gameName,
+                        Collectors.groupingBy(MetricsService.CommandMetricDto::playerName)));
         return commands.stream()
                 .filter(game -> isInDateRange(game.timestamp().toLocalDate(), body))
                 .filter(game -> !body.isTourney() || isTournamentGame(game.gameName()))
@@ -58,11 +68,12 @@ public class StatisticsService {
                     String targetPlayer = cmd.command()
                             .substring("ping ".length())
                             .trim();
-                    return commands.stream()
-                            .filter(c -> c.playerName().equals(targetPlayer))
-                            .filter(c -> c.gameName().equals(cmd.gameName()))
+                    return byGameAndPlayer
+                            .getOrDefault(cmd.gameName(), Map.of())
+                            .getOrDefault(targetPlayer, List.of())
+                            .stream()
                             .filter(c -> c.timestamp().isAfter(cmd.timestamp()))
-                            .min(Comparator.comparing(MetricsService.CommandMetricDto::timestamp))
+                            .findFirst()
                             .map(response -> new Reaction(
                                     cmd.gameName(),
                                     cmd.playerName(),
@@ -87,11 +98,20 @@ public class StatisticsService {
                 .filter(game -> isInDateRange(game, body))
                 .filter(game -> !body.isTourney() || isTournamentGame(game))
                 .flatMap(gameHistory -> gameHistory.getResults().stream())
-                .map(PlayerResult::getDeckName).distinct().toList().stream()
-                .map(DeckService::getDeck)
+                // Game history stores the deck's display name; resolve it to the deck file through the player's decks
+                .filter(result -> result.getPlayerName() != null && result.getDeckName() != null)
+                .map(result -> DeckService.get(result.getPlayerName(), result.getDeckName()))
                 .filter(Objects::nonNull)
+                .map(DeckInfo::getDeckId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .map(DeckService::getDeck)
+                .filter(deck -> deck != null && deck.getDeck() != null && deck.getDeck().getCrypt() != null)
                 .flatMap(deck -> deck.getDeck().getCrypt().getCards().stream())
-                .map(card -> CardService.get(card.getName()))
+                // CardService.get looks up by card id; fall back to the name for cards saved without one
+                .map(card -> card.getId() != null
+                        ? CardService.get(String.valueOf(card.getId()))
+                        : CardService.findCardExact(card.getName(), true).orElse(null))
                 .filter(Objects::nonNull)
                 .flatMap(cardSummary -> cardSummary.getClans().stream())
                 .collect(Collectors.groupingBy(clan -> clan, Collectors.counting()));
@@ -105,7 +125,7 @@ public class StatisticsService {
         Map<String, Integer> gw = new HashMap<>();
         Map<String, Double> vp = new HashMap<>();
         Map<String, Double> vpMax = new HashMap<>();
-        Map<String, Long> nationPlayers = new HashMap<>();
+        Map<String, Set<String>> nationPlayers = new HashMap<>();
         Map<String, Integer> games = new HashMap<>();
         Map<String, Set<String>> opponents = new HashMap<>();
         Map<String, Map<String, Integer>> opponentCounts = new HashMap<>();
@@ -170,7 +190,7 @@ public class StatisticsService {
                                 String.valueOf(
                                         maxWinStreak.getOrDefault(key, 0)
                                 ),
-                                nationPlayers.get(key) == null ? "-" : String.valueOf(nationPlayers.get(key))
+                                nationPlayers.get(key) == null ? "-" : String.valueOf(nationPlayers.get(key).size())
                         )
                 ));
     }
@@ -185,7 +205,7 @@ public class StatisticsService {
             Map<String, Map<String, Integer>> opponentCounts,
             Map<String, Integer> currentWinStreak,
             Map<String, Integer> maxWinStreak,
-            Map<String, Long> nationPlayers) {
+            Map<String, Set<String>> nationPlayers) {
 
         for (PlayerResult result : game.getResults()) {
             String name = result.getPlayerName();
@@ -202,7 +222,7 @@ public class StatisticsService {
             Map<String, Map<String, Integer>> opponentCounts,
             Map<String, Integer> currentWinStreak,
             Map<String, Integer> maxWinStreak,
-            Map<String, Long> nationPlayers
+            Map<String, Set<String>> nationPlayers
     ) {
         for (PlayerResult result : game.getResults()) {
             String name = result.getDeckName() + " / " + result.getPlayerName();
@@ -220,15 +240,15 @@ public class StatisticsService {
             Map<String, Map<String, Integer>> opponentCounts,
             Map<String, Integer> currentWinStreak,
             Map<String, Integer> maxWinStreak,
-            Map<String, Long> nationPlayers
+            Map<String, Set<String>> nationPlayers
     ) {
         for (PlayerResult result : game.getResults()) {
             try {
                 String name = PlayerService.get(result.getPlayerName()).getCountryCode();
-                nationPlayers.merge(name, 1L, Long::sum);
                 if (StringUtils.isBlank(name)) {
                     continue;
                 }
+                nationPlayers.computeIfAbsent(name, k -> new HashSet<>()).add(result.getPlayerName());
                 StatisticsService.populateStats(game, name, result, gw, vp, games, vpMax, opponents, opponentCounts, currentWinStreak, maxWinStreak);
             } catch (Exception e) {
                 //Player not found
@@ -477,6 +497,7 @@ public class StatisticsService {
                 ).equals(month))
                 .flatMap(game -> game.getResults().stream())
                 .filter(PlayerResult::isGameWin)
+                .filter(result -> keyExtractor.apply(result) != null)
                 .collect(Collectors.groupingBy(
                         keyExtractor,
                         Collectors.counting()
@@ -608,20 +629,9 @@ public class StatisticsService {
             List<MetricsService.PlayerMetricDto> load,
             Function<MetricsService.PlayerMetricDto, String> keyExtractor) {
         return load.stream()
-                .filter(data -> {
-                    if(!body.fromDate().equals("") && !body.toDate().equals("")) {
-                        return data.timestamp().toLocalDate().isAfter(LocalDate.parse(body.fromDate())) &&
-                                data.timestamp().toLocalDate().isBefore(LocalDate.parse(body.toDate()));
-                    }
-                    return true;
-                })
-                .filter(data -> {
-                    if(body.isTourney()) {
-                        return data.gameName().contains("Final Table") ||
-                                Pattern.compile("Round\\s+\\d+\\s*-\\s*Table\\s+\\d+").matcher(data.gameName()).find();
-                    }
-                    return true;
-                })
+                .filter(Objects::nonNull)
+                .filter(data -> isInDateRange(data.timestamp().toLocalDate(), body))
+                .filter(data -> !body.isTourney() || isTournamentGame(data.gameName()))
                 .collect(Collectors.groupingBy(
                         keyExtractor,
                         Collectors.collectingAndThen(
@@ -652,20 +662,8 @@ public class StatisticsService {
         return load.stream()
                 .filter(Objects::nonNull)
                 .filter(cmd -> Objects.equals(cmd.status(),"INFO"))
-                .filter(data -> {
-                    if(!body.fromDate().equals("") && !body.toDate().equals("")) {
-                        return data.timestamp().toLocalDate().isAfter(LocalDate.parse(body.fromDate())) &&
-                                data.timestamp().toLocalDate().isBefore(LocalDate.parse(body.toDate()));
-                    }
-                    return true;
-                })
-                .filter(data -> {
-                    if(body.isTourney()) {
-                        return data.gameName().contains("Final Table") ||
-                                Pattern.compile("Round\\s+\\d+\\s*-\\s*Table\\s+\\d+").matcher(data.gameName()).find();
-                    }
-                    return true;
-                })
+                .filter(data -> isInDateRange(data.timestamp().toLocalDate(), body))
+                .filter(data -> !body.isTourney() || isTournamentGame(data.gameName()))
                 .collect(Collectors.groupingBy(
                         keyExtractor,
                         Collectors.collectingAndThen(
@@ -777,9 +775,10 @@ public class StatisticsService {
     public static boolean isTournamentGame(GameHistory game) {
         return isTournamentGame(game.getName());
     }
+    private static final Pattern TOURNAMENT_TABLE = Pattern.compile("Round\\s+\\d+\\s*-\\s*Table\\s+\\d+");
+
     public static boolean isTournamentGame(String gameName) {
-        return gameName.contains("Final Table") ||
-                Pattern.compile("Round\\s+\\d+\\s*-\\s*Table\\s+\\d+").matcher(gameName).find();
+        return gameName != null && (gameName.contains("Final Table") || TOURNAMENT_TABLE.matcher(gameName).find());
     }
 
     public static boolean isInDateRange(GameHistory game, StatisticsResource.StatsRequest body) {
@@ -864,7 +863,7 @@ public class StatisticsService {
                       Map<String, Map<String, Integer>> opponentCounts,
                       Map<String, Integer> currentWinStreak,
                       Map<String, Integer> maxWinStreak,
-                      Map<String, Long> nationPlayers
+                      Map<String, Set<String>> nationPlayers
         );
     }
 

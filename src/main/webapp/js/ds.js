@@ -3488,6 +3488,16 @@ function exportCsv() {
     DS.exportPastGamesAsCsv({callback: (data) => createCsvDownloadLink(data, 'past-games.csv'), errorHandler: errorhandler});
 }
 
+// Escape text before putting it into an HTML template (player and deck names are user input)
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 function toggleLoading(target) {
     $("#loadingScreen").toggleClass("d-none");
     $(target).toggleClass("d-none");
@@ -3531,8 +3541,11 @@ function renderStats() {
         toggleLoading("#kpiContainer")
         DS.statsJolKpis(player, {
             callback: (data) => {
-                createKpis(data);
-                toggleLoading("#kpiContainer");
+                try {
+                    createKpis(data);
+                } finally {
+                    toggleLoading("#kpiContainer");
+                }
             },
              errorHandler: (error) => {
                  toggleLoading("#kpiContainer");
@@ -3624,44 +3637,24 @@ function renderStats() {
 }
 
 function createKpis(kpis) {
+    // KPIs are rebuilt every 15 minutes on the server, so say how fresh they are
+    $('#kpiGeneratedAt').text(kpis.generatedAt
+        ? 'Updated ' + new Date(kpis.generatedAt).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})
+        : '');
     //Active Games Card
     $('#currentMonthActiveGames').text(kpis.activeGames[0]);
-    $('#currentMonthActiveGamesChange')
-        .empty()
-        .append(kpis.activeChangeMonth[0] >=0 ? '<i class="bi bi-arrow-up"></i>' : '<i class="bi bi-arrow-down"></i>')
-        .addClass(kpis.activeChangeMonth[0] >=0 ? 'text-success' : 'text-danger')
-        .append(kpis.activeChangeMonth[0] + " since last month");
+    setChange('#currentMonthActiveGamesChange', kpis.activeChangeMonth[0]);
     $('#lastMonthActiveGames').text(kpis.activeGames[1]);
-    $('#lastMonthActiveGamesChange')
-        .empty()
-        .append(kpis.activeChangeMonth[1] >=0 ? '<i class="bi bi-arrow-up"></i>' : '<i class="bi bi-arrow-down"></i>')
-        .addClass(kpis.activeChangeMonth[1] >=0 ? 'text-success' : 'text-danger')
-        .append(kpis.activeChangeMonth[1] + " since last month");
+    setChange('#lastMonthActiveGamesChange', kpis.activeChangeMonth[1]);
     $('#beforeLastMonthActiveGames').text(kpis.activeGames[2]);
-    $('#beforeLastMonthActiveGamesChange')
-        .empty()
-        .append(kpis.activeChangeMonth[2] >=0 ? '<i class="bi bi-arrow-up"></i>' : '<i class="bi bi-arrow-down"></i>')
-        .addClass(kpis.activeChangeMonth[2] >=0 ? 'text-success' : 'text-danger')
-        .append(kpis.activeChangeMonth[2] + " since last month");
+    setChange('#beforeLastMonthActiveGamesChange', kpis.activeChangeMonth[2]);
     //Tournament Games Card
     $('#currentMonthActiveTournamentGames').text(kpis.tournamentGames[0]);
-    $('#currentMonthActiveTournamentGamesChange')
-        .empty()
-        .append(kpis.activeTourChangeMonth[0] >=0 ? '<i class="bi bi-arrow-up"></i>' : '<i class="bi bi-arrow-down"></i>')
-        .addClass(kpis.activeTourChangeMonth[0] >=0 ? 'text-success' : 'text-danger')
-        .append(kpis.activeTourChangeMonth[0]+" since last month");
+    setChange('#currentMonthActiveTournamentGamesChange', kpis.activeTourChangeMonth[0]);
     $('#lastMonthActiveTournamentGames').text(kpis.tournamentGames[1]);
-    $('#lastMonthActiveTournamentGamesChange')
-        .empty()
-        .append(kpis.activeTourChangeMonth[1] >=0 ? '<i class="bi bi-arrow-up"></i>' : '<i class="bi bi-arrow-down"></i>')
-        .addClass(kpis.activeTourChangeMonth[1] >=0 ? 'text-success' : 'text-danger')
-        .append(kpis.activeTourChangeMonth[1]+" since last month");
+    setChange('#lastMonthActiveTournamentGamesChange', kpis.activeTourChangeMonth[1]);
     $('#beforeLastMonthActiveTournamentGames').text(kpis.tournamentGames[2]);
-    $('#beforeLastMonthActiveTournamentGamesChange')
-        .empty()
-        .append(kpis.activeTourChangeMonth[2] >=0 ? '<i class="bi bi-arrow-up"></i>' : '<i class="bi bi-arrow-down"></i>')
-        .addClass(kpis.activeTourChangeMonth[2] >=0 ? 'text-success' : 'text-danger')
-        .append(kpis.activeTourChangeMonth[2] + " since last month");
+    setChange('#beforeLastMonthActiveTournamentGamesChange', kpis.activeTourChangeMonth[2]);
     //PAST GAMES CARD
     $('#currentMonthPastGames').text(kpis.pastGames);
     $('#currentMonthPastTournamentGames').text(kpis.pastTournament);
@@ -3701,14 +3694,25 @@ function createKpis(kpis) {
     fillChatCommandRatios(kpis.chatCommandRatioDto);
 }
 
+// The server sends changes as text such as "+12.3%" or "-5.0%"
+function setChange(target, change) {
+    const up = parseFloat(change) >= 0;
+    $(target)
+        .empty()
+        .removeClass('text-success text-danger')
+        .addClass(up ? 'text-success' : 'text-danger')
+        .append(up ? '<i class="bi bi-arrow-up"></i>' : '<i class="bi bi-arrow-down"></i>')
+        .append(document.createTextNode(" " + change + " since last month"));
+}
+
 function fillTop(top, target) {
     const topPlayers = document.getElementById(target);
     const isNations = target.toLowerCase().includes("nations");
-    topPlayers.innerHTML = top.map((player, index) => {
+    topPlayers.innerHTML = (top || []).map((player, index) => {
         const [key, value] = Object.entries(player)[0];
         const display = isNations
-            ? `<span class="fi fi-${key.toLowerCase()} me-2"></span>`
-            : key;
+            ? `<span class="fi fi-${escapeHtml(key.toLowerCase())} me-2"></span>`
+            : escapeHtml(key);
         return `
         <div class="list-group-item px-0 d-flex justify-content-between align-items-center">
             <div>
@@ -3717,7 +3721,7 @@ function fillTop(top, target) {
             </div>
 
             <span class="text-body-secondary small">
-                ${value} wins
+                ${escapeHtml(value)} wins
             </span>
         </div>
     `;
@@ -3728,7 +3732,7 @@ function fillChatCommandRatios(data) {
     const container = $('#chatCommandRatioPlayers');
     container.empty();
 
-    data.forEach((player, index) => {
+    (data || []).forEach((player, index) => {
         container.append(`
             <div class="list-group-item px-0">
                 <div class="d-flex justify-content-between">
@@ -3736,7 +3740,7 @@ function fillChatCommandRatios(data) {
                         <span class="fw-semibold me-2">
                             ${index + 1}.
                         </span>
-                        ${player.playerName}
+                        ${escapeHtml(player.playerName)}
                     </span>
 
                     <span class="fw-semibold">
@@ -3768,7 +3772,7 @@ function fillPeakActivity(data, target) {
     const container = $(target);
     container.empty();
 
-    Object.entries(data)
+    Object.entries(data || {})
         .sort(([, eventsA], [, eventsB]) => Number(eventsB) - Number(eventsA))
         .forEach(([key, events], index) => {
             const displayTime = target === '#peakActivityHours' || target === '#playerActivityHours' ? `${key}:00` : key;
@@ -3776,7 +3780,7 @@ function fillPeakActivity(data, target) {
                 <div class="list-group-item d-flex justify-content-between px-0">
                     <span>
                         <span class="fw-semibold me-2">${index + 1}.</span>
-                        ${displayTime}
+                        ${escapeHtml(displayTime)}
                     </span>
                     <span class="text-body-secondary">
                         ${Number(events).toLocaleString()} events
@@ -3791,12 +3795,13 @@ function fillOverallOverview(data) {
     $('#overallChat').text(data.totalChat.toLocaleString());
     $('#overallCommand').text(data.totalCmd.toLocaleString());
     $('#overallUniqueUsers').text(data.uniqueUsers.toLocaleString());
-    $('#overallMostActivePlayer').text(data.mostActivePlayer);
+    $('#overallMostActivePlayer').text(data.mostActivePlayer ?? '-');
     $('#overallMostActivePlayerEvents').text(data.mostActivePlayerEvents.toLocaleString());
-    $('#overallMostActiveGame').text(data.mostActiveGame);
-    $('#overallMostActiveGameEvents').text(data.mostActiveGameEvents[0].toLocaleString());
-    $('#overallMostActiveGameChat').text(data.mostActiveGameEvents[1].toLocaleString());
-    $('#overallMostActiveGameCommand').text(data.mostActiveGameEvents[2].toLocaleString());
+    const gameEvents = data.mostActiveGameEvents || [0, 0, 0];
+    $('#overallMostActiveGame').text(data.mostActiveGame ?? '-');
+    $('#overallMostActiveGameEvents').text(gameEvents[0].toLocaleString());
+    $('#overallMostActiveGameChat').text(gameEvents[1].toLocaleString());
+    $('#overallMostActiveGameCommand').text(gameEvents[2].toLocaleString());
 }
 
 function fillMonthlyActivity(prefix, data) {
@@ -3805,7 +3810,7 @@ function fillMonthlyActivity(prefix, data) {
     $(`#${prefix}Chat`).text(data.totalChat.toLocaleString());
     $(`#${prefix}Command`).text(data.totalCommand.toLocaleString());
     $(`#${prefix}UniqueUsers`).text(data.uniqueUsers.toLocaleString());
-    $(`#${prefix}MostActiveDay`).text(data.mostActiveDay);
+    $(`#${prefix}MostActiveDay`).text(data.mostActiveDay ?? '-');
     $(`#${prefix}MostActiveDayEvents`).text(data.mostActiveDayEvents.toLocaleString());
     $(`#${prefix}MostActiveHour`).text(`${data.mostActiveHour}:00`);
     $(`#${prefix}MostActiveHourEvents`).text(data.mostActiveHourEvents.toLocaleString());
@@ -3814,15 +3819,15 @@ function fillMonthlyActivity(prefix, data) {
 
     topPlayers.empty();
 
-    Object.entries(data.topPlayers).forEach(([playerName, events], index) => {
+    Object.entries(data.topPlayers || {}).forEach(([playerName, events], index) => {
         topPlayers.append(`
         <div class="list-group-item d-flex justify-content-between px-0">
             <span>
                 <span class="fw-semibold me-2">${index + 1}.</span>
-                ${playerName}
+                ${escapeHtml(playerName)}
             </span>
             <span class="text-body-secondary">
-                ${events.toLocaleString()} events
+                ${escapeHtml(events)}
             </span>
         </div>
     `);
