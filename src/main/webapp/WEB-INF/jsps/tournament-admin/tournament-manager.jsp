@@ -16,24 +16,25 @@
         <button onclick="createTournamentTables()" class="btn btn-outline-success btn-sm">Create Rounds</button>
       </div>
     </div>
+    <div id="tourPhaseActions" class="d-flex gap-2 flex-wrap align-items-center"></div>
     <div id="saveFinal" class="d-none">
       <div class="d-flex gap-1 flex-wrap mt-2">
-        <button onclick="saveFinal()" class="btn btn-outline-secondary btn-sm">Save Final</button>
+        <button onclick="saveFinal()" class="btn btn-outline-secondary btn-sm">Save Seating</button>
         <button onclick="startSeeding()" class="btn btn-outline-secondary btn-sm">Start Seeding</button>
         <button onclick="startFinal()" class="btn btn-outline-success btn-sm">Start Final</button>
       </div>
     </div>
-    <div id="finalStartedMsg" class="d-none alert alert-info mt-2">Finals already started — see seating below.</div>
+    <div id="finalStartedMsg" class="d-none alert alert-info mt-2">The final is in progress. Close it here once the admin has checked the scores.</div>
+    <div id="tourPhaseMsg" class="d-none alert mt-2" role="status"></div>
     <div id="importTablesMsg" class="d-none alert mt-2"></div>
     <div id="createTablesError" class="d-none alert alert-danger mt-2"></div>
     <div id="tourRounds" class="flex-fill overflow-auto mt-2 min-h-0"></div>
     <div id="tourFinal" class="d-none flex-fill overflow-auto min-h-0">
-      <span class="h4">Tournament Players</span>
-      <ul id="finalPlayers" class="card-body p-1 grid sortableFinal"></ul>
       <div>
         <div class="card-body p-1">
-          <span class="h4">Final Table</span>
-          <i class="bi bi-shuffle" onclick="shuffleSeeding()"></i>
+          <span class="h4">Final Table Seating</span>
+          <i class="bi bi-shuffle" onclick="shuffleSeeding()" title="Rotate the seating"></i>
+          <p class="small text-muted mb-1">Table order, as agreed during the seating procedure. Separate from the seed order above.</p>
           <ul id="finalTable" class="border list-group sortableFinal" style="min-height: 38px"></ul>
         </div>
       </div>

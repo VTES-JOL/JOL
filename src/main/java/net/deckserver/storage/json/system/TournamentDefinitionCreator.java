@@ -1,7 +1,7 @@
 package net.deckserver.storage.json.system;
 
 import net.deckserver.game.enums.GameFormat;
-import net.deckserver.game.enums.GameStatus;
+import net.deckserver.game.enums.TournamentStatus;
 import net.deckserver.game.enums.TournamentFormat;
 
 import java.time.OffsetDateTime;
@@ -62,7 +62,7 @@ public class TournamentDefinitionCreator {
         getTourDef().setSpecialRules(tournamentSpecialRules);
         return this;
     }
-    public TournamentDefinitionCreator withStatus(GameStatus status) {
+    public TournamentDefinitionCreator withStatus(TournamentStatus status) {
         getTourDef().setStatus(status);
         return this;
     }

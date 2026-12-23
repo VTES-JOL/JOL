@@ -1,6 +1,8 @@
 package net.deckserver.game;
 
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.ToDoubleFunction;
@@ -54,6 +56,32 @@ public final class GameOutcome {
     public static Optional<String> gameWinner(Map<String, ? extends Number> victoryPointsByPlayer) {
         return gameWinner(victoryPointsByPlayer.entrySet(), e -> e.getValue().doubleValue())
                 .map(Map.Entry::getKey);
+    }
+
+    /**
+     * Decides the winner of a tournament final. Unlike a preliminary round there is no minimum: the
+     * finalist with the most victory points wins, and a tie for the lead goes to the best seed
+     * (earliest in {@code seeding}).
+     *
+     * @param victoryPointsByPlayer each finalist's victory-point total
+     * @param seeding               the finalists in seed order, best seed first
+     * @return the winning finalist, or empty if there are no finalists
+     */
+    public static Optional<String> finalWinner(Map<String, ? extends Number> victoryPointsByPlayer, List<String> seeding) {
+        double topVP = victoryPointsByPlayer.values().stream().mapToDouble(Number::doubleValue).max().orElse(Double.NaN);
+        if (Double.isNaN(topVP)) {
+            return Optional.empty();
+        }
+        List<String> leaders = victoryPointsByPlayer.entrySet().stream()
+                .filter(e -> Math.abs(e.getValue().doubleValue() - topVP) < EPSILON)
+                .map(Map.Entry::getKey)
+                .toList();
+        return leaders.stream().min(Comparator.comparingInt(player -> seedOf(player, seeding)));
+    }
+
+    private static int seedOf(String player, List<String> seeding) {
+        int index = seeding.indexOf(player);
+        return index < 0 ? Integer.MAX_VALUE : index;
     }
 
     /**

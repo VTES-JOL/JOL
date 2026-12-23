@@ -39,6 +39,7 @@
                     <p class="text-muted small mb-2">You have been selected for the final table. Seeding order below —
                         seat selection will open in turn.</p>
                     <ol id="finalsSeedingList" class="list-group list-group-numbered"></ol>
+                    <p id="finalsSeatingInfo" class="small mt-2 mb-0 d-none"></p>
                 </div>
             </div>
         </div>

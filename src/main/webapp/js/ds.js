@@ -125,9 +125,16 @@ const DS = {
     saveTables:              (tourName, rounds, opts) => apiPut(`/tournament/${_enc(tourName)}/rounds`, rounds, opts),
     importTables:            (tourName, csvData, opts) => apiPost(`/tournament/${_enc(tourName)}/rounds/import`, {csvData}, opts),
     createFinalTable:        (tourName, opts) => apiPost(`/tournament/${_enc(tourName)}/final`, {}, opts),
-    setFinalSeeding:         (tourName, seeding, opts) => apiPut(`/tournament/${_enc(tourName)}/seeding`, seeding, opts),
     loadFinalSeeding:        (tourName, opts) => apiGet(`/tournament/${_enc(tourName)}/seeding`, opts),
-    closeTournament:         (tourName, opts) => apiPost(`/tournament/${_enc(tourName)}/close`, {}, opts),
+    endPlay:                 (tourName, opts) => apiPost(`/tournament/${_enc(tourName)}/end-play`, {}, opts),
+    startFinals:             (tourName, opts) => apiPost(`/tournament/${_enc(tourName)}/start-finals`, {}, opts),
+    getOpenTables:           (tourName, opts) => apiGet(`/tournament/${_enc(tourName)}/open-tables`, opts),
+    getFinals:               (tourName, opts) => apiGet(`/tournament/${_enc(tourName)}/finals`, opts),
+    getFinalSeating:         (tourName, opts) => apiGet(`/tournament/${_enc(tourName)}/final-seating`, opts),
+    saveFinalSeating:        (tourName, seating, opts) => apiPut(`/tournament/${_enc(tourName)}/final-seating`, seating, opts),
+    getFinalSummary:         (tourName, opts) => apiGet(`/tournament/${_enc(tourName)}/final-summary`, opts),
+    closeFinal:              (tourName, opts) => apiPost(`/tournament/${_enc(tourName)}/final/close`, {}, opts),
+    cleanupTournament:       (tourName, opts) => apiPost(`/tournament/${_enc(tourName)}/cleanup`, {}, opts),
     joinTournament:          (game, opts) => apiPost(`/tournament/${_enc(game)}/join`, {}, opts),
     leaveTournament:         (game, opts) => apiPost(`/tournament/${_enc(game)}/leave`, {}, opts),
     registerTournamentDeck:  (tournament, deckName, opts) => apiPost(`/tournament/${_enc(tournament)}/deck`, {deckName}, opts),
@@ -144,6 +151,7 @@ const DS = {
     publishTournament:       (tourName, opts) => apiPost(`/tournament/${_enc(tourName)}/publish`, {}, opts),
     getRoundSummary:         (tourName, opts) => apiGet(`/tournament/${_enc(tourName)}/round-summary`, opts),
     closeTableGame:          (tourName, round, table, opts) => apiPost(`/tournament/${_enc(tourName)}/round/${round}/table/${table}/close`, {}, opts),
+    timeoutTable:            (tourName, round, table, opts) => apiPost(`/tournament/${_enc(tourName)}/round/${round}/table/${table}/timeout`, {}, opts),
     recreateTable:           (tourName, round, table, csvData, opts) => apiPost(`/tournament/${_enc(tourName)}/round/${round}/table/${table}/recreate`, {csvData}, opts),
     getStandings:            (tourName, opts) => apiGet(`/tournament/${_enc(tourName)}/standings`, opts),
     getAllRegisteredPlayers:  (tourName, opts) => apiGet(`/tournament/${_enc(tourName)}/registered`, opts),
@@ -908,11 +916,28 @@ function callbackCreateTournament(success, name, originalName) {
     }
 }
 
+const TOURNAMENT_STATUS_BADGES = {
+    EDIT:       {cls: 'text-bg-warning',   label: 'Draft'},
+    STARTING:   {cls: 'text-bg-secondary', label: 'Starting'},
+    ACTIVE:     {cls: 'text-bg-success',   label: 'Active'},
+    FINALISING: {cls: 'text-bg-info',      label: 'Finalising'},
+    FINALS:     {cls: 'text-bg-danger',    label: 'Finals'},
+    COMPLETE:   {cls: 'text-bg-dark',      label: 'Complete'}
+};
+
+function tournamentStatusBadge(status) {
+    let b = TOURNAMENT_STATUS_BADGES[status] || TOURNAMENT_STATUS_BADGES.EDIT;
+    return $('<span class="badge"/>').addClass(b.cls).text(b.label);
+}
+
+function setAdminListStatus(name, status) {
+    let item = $('#tournamentAdminList .tournament-admin-entry').filter(function() { return $(this).attr('data-name') === name; });
+    item.attr('data-status', status).data('status', status);
+    item.find('.badge').replaceWith(tournamentStatusBadge(status));
+}
+
 function addTournamentToAdminList(name, status, regEnd, playStart, playEnd) {
-    let badge;
-    if (status === "ACTIVE") badge = $('<span class="badge text-bg-success">Active</span>');
-    else if (status === "STARTING") badge = $('<span class="badge text-bg-secondary">Starting</span>');
-    else badge = $('<span class="badge text-bg-warning">Draft</span>');
+    let badge = tournamentStatusBadge(status);
     let item = $('<li class="list-group-item d-flex justify-content-between align-items-center tournament-admin-entry" style="cursor:pointer">')
         .attr('data-name', name)
         .attr('data-status', status)
@@ -955,11 +980,6 @@ function loadTournamentDetails(name) {
     DS.loadTournamentDetails(name, {callback: callbackLoadTournamentDetails, errorHandler: errorhandler});
 }
 
-function closeTournament() {
-    let nameOfTournament = $("#nameOfTournament").val();
-    DS.closeTournament(nameOfTournament, {callback: processData, errorHandler: errorhandler});
-}
-
 function loadTournament(name) {
     let sel = $("#nameOfTournament");
     if (sel.find(`option[value="${name}"]`).length === 0) {
@@ -994,14 +1014,15 @@ function callbackStatusTournament(isActive) {
 }
 
 function saveFinal() {
-    let tournamentSelected = $("#nameOfTournament option:selected").text();
-    let players = new Array();
-    $.each($("#finalTable").find("li"), function(index, player) {
-        players.push(player.firstChild.firstChild.textContent);
-    })
-    DS.saveFinal(tournamentSelected, players, {callback: processData, errorHandler: errorhandler});
-    //reset
-    $("#tourFinal").addClass("d-none");
+    let name = $("#nameOfTournament").val();
+    DS.saveFinalSeating(name, currentFinalSeating(), {
+        callback: function() { showTourMessage("Seating saved.", "success"); },
+        errorHandler: tourActionErrorHandler
+    });
+}
+
+function currentFinalSeating() {
+    return $("#finalTable li").map(function() { return $(this).find("[data-player]").attr("data-player"); }).get();
 }
 
 function startSeeding() {
@@ -1012,12 +1033,19 @@ function startSeeding() {
 }
 
 function startFinal() {
-    if (confirm("Are you sure you want to START the FINAL?")) {
-        let tournamentSelected = $("#nameOfTournament option:selected").text();
-        DS.createFinalTable(tournamentSelected, {callback: processData, errorHandler: errorhandler});
-        //reset
-        $("#saveFinal").addClass("d-none");
-    }
+    let name = $("#nameOfTournament").val();
+    let seating = currentFinalSeating();
+    if (!confirm("Start the final for \"" + name + "\"?\n\nSeating: " + seating.join(", "))) return;
+    // Save the seating shown, then start the final in that order
+    DS.saveFinalSeating(name, seating, {
+        callback: function() {
+            DS.createFinalTable(name, {
+                callback: function() { loadFinalsAdmin(name); },
+                errorHandler: tourActionErrorHandler
+            });
+        },
+        errorHandler: tourActionErrorHandler
+    });
 }
 
 function callbackLoadTournamentDetails(data) {
@@ -1132,10 +1160,7 @@ function callbackTournamentAdmin(data) {
     let current = sel.val();
     sel.empty();
     (data.tournaments || []).forEach(function(t) {
-        let badge;
-        if (t.status === 'ACTIVE') badge = $('<span class="badge text-bg-success">Active</span>');
-        else if (t.status === 'STARTING') badge = $('<span class="badge text-bg-secondary">Starting</span>');
-        else badge = $('<span class="badge text-bg-warning">Draft</span>');
+        let badge = tournamentStatusBadge(t.status);
         let item = $('<li class="list-group-item d-flex justify-content-between align-items-center tournament-admin-entry" style="cursor:pointer">')
             .attr('data-name', t.name)
             .attr('data-status', t.status)
@@ -1191,12 +1216,14 @@ function tournamentAdminClick(el) {
         } else {
             loadTournamentDetails(name);
         }
-    } else if (status === "ACTIVE") {
-        if (now <= playEnd) {
-            loadTournamentReadOnly(name);
-        } else {
-            loadFinalsAdmin(name);
-        }
+    } else if (status === "ACTIVE" || status === "FINALISING") {
+        // The view follows the tournament's status, never the clock: tables stay closable until an
+        // admin explicitly ends play and then starts the finals.
+        loadTournamentReadOnly(name, status, $(el).data("play-end"));
+    } else if (status === "FINALS") {
+        loadFinalsAdmin(name);
+    } else if (status === "COMPLETE") {
+        loadCompleteAdmin(name);
     }
 }
 
@@ -1209,9 +1236,7 @@ function publishTournament() {
             if (success) {
                 $("#tourMsg").text("Tournament published").addClass("text-success").removeClass("text-warning");
                 $("#publishBtnContainer").hide();
-                let item = $('#tournamentAdminList .tournament-admin-entry[data-name="' + name + '"]');
-                item.attr('data-status', 'STARTING');
-                item.find('.badge').removeClass('text-bg-warning').addClass('text-bg-secondary').text('Starting');
+                setAdminListStatus(name, 'STARTING');
             } else {
                 $("#tourMsg").text("Publish failed").addClass("text-warning").removeClass("text-success");
             }
@@ -1220,27 +1245,116 @@ function publishTournament() {
     });
 }
 
-function loadTournamentReadOnly(name) {
+// ---------------------------------------------------------------------------
+// Tournament admin: ACTIVE / FINALISING / FINALS / COMPLETE views
+// ---------------------------------------------------------------------------
+
+let _adminTour = {name: null, status: null};
+
+function apiErrorText(err) {
+    return String(err).replace(/^Error:\s*/, '').replace(/^\d{3}:\s*/, '');
+}
+
+function showTourMessage(text, kind) {
+    $("#tourPhaseMsg")
+        .removeClass("d-none alert-danger alert-success alert-info alert-warning")
+        .addClass("alert-" + (kind || "info"))
+        .text(text);
+}
+
+/** Shows why a tournament action was refused, instead of the global connection-lost handler. */
+function tourActionErrorHandler(err) {
+    if (/^(Error:\s*)?401/.test(String(err))) {
+        errorhandler('401');
+        return;
+    }
+    showTourMessage(apiErrorText(err), "danger");
+}
+
+function openAdminTournament(name, status) {
     let sel = $("#nameOfTournament");
-    if (sel.find(`option[value="${name}"]`).length === 0) {
+    if (sel.find(`option[value="${CSS.escape(name)}"]`).length === 0) {
         sel.append($("<option>").val(name).text(name));
     }
     sel.val(name);
-    $("#tourTablesTitle").text(name);
+    $("#tourTablesTitle").text(name + " ").append(tournamentStatusBadge(status));
+    _adminTour = {name: name, status: status};
     resetTournamentManager();
     enterTourTablesMode();
-    DS.getRoundSummary(name, {callback: callbackRoundSummaryReadOnly, errorHandler: errorhandler});
+}
+
+function loadTournamentReadOnly(name, status, playEnd) {
+    openAdminTournament(name, status || "ACTIVE");
+    _adminTour.playEnd = playEnd;
+    renderRoundPhaseActions();
+    refreshRoundSummary();
+}
+
+function refreshRoundSummary() {
+    DS.getRoundSummary(_adminTour.name, {callback: callbackRoundSummaryReadOnly, errorHandler: tourActionErrorHandler});
+}
+
+function renderRoundPhaseActions(openCount) {
+    let actions = $("#tourPhaseActions").empty();
+    let name = _adminTour.name;
+    if (_adminTour.status === "ACTIVE") {
+        actions.append($("<button/>").addClass("btn btn-sm btn-outline-warning").text("End Play")
+            .on("click", function() { endTournamentPlay(name); }));
+    } else if (_adminTour.status === "FINALISING") {
+        let summary = $("<span/>").addClass("small text-muted");
+        if (openCount === undefined) summary.text("Checking open tables…");
+        else if (openCount === 0) summary.text("All round tables are closed.");
+        else summary.text(openCount + " round table(s) still open: time out each one, let a judge check the scores, then close it.");
+        actions.append($("<button/>").addClass("btn btn-sm btn-outline-success").text("Start Finals")
+            .prop("disabled", openCount !== 0)
+            .on("click", function() { startTournamentFinals(name); }), summary);
+    }
+}
+
+function endTournamentPlay(name) {
+    let playEndValue = _adminTour.playEnd;
+    let playEnd = playEndValue ? new Date(playEndValue) : null;
+    let early = playEnd && new Date() < playEnd
+        ? "\n\nPlay is scheduled to end on " + moment(playEnd).tz("UTC").format("D MMM YYYY") + ". This ends it now."
+        : "";
+    if (!confirm("End play for \"" + name + "\"?\n\nTables can no longer be recreated. Open tables are then timed out and closed before the finals." + early)) return;
+    DS.endPlay(name, {
+        callback: function() {
+            setAdminListStatus(name, "FINALISING");
+            loadTournamentReadOnly(name, "FINALISING", playEndValue);
+        },
+        errorHandler: tourActionErrorHandler
+    });
+}
+
+function startTournamentFinals(name) {
+    if (!confirm("Start the finals for \"" + name + "\"?\n\nRound results are now final. Next, choose and seed the finalists.")) return;
+    DS.startFinals(name, {
+        callback: function() {
+            setAdminListStatus(name, "FINALS");
+            loadFinalsAdmin(name);
+        },
+        errorHandler: tourActionErrorHandler
+    });
 }
 
 function callbackRoundSummaryReadOnly(data) {
     let tourRounds = $("#tourRounds");
     tourRounds.empty();
-    let tourName = $("#nameOfTournament").val();
+    let tourName = _adminTour.name;
+    let status = _adminTour.status;
+    let openCount = 0;
     $.each(data, function(round, tables) {
         let label = $("<span/>").addClass("h4").text("Round " + round);
         let tableList = $("<div/>").addClass("row g-2 mt-1");
         $.each(tables, function(table, players) {
-            let tableLabel = $("<div/>").addClass("fw-semibold mb-1").text("Table " + table);
+            let open = players.length > 0 && players[0].open;
+            if (open) openCount++;
+            let allDone = players.every(p => p.pool <= 0);
+            let tableLabel = $("<div/>").addClass("fw-semibold mb-1 d-flex justify-content-between align-items-center")
+                .append($("<span/>").text("Table " + table));
+            if (!open) tableLabel.append($("<span/>").addClass("badge text-bg-secondary").text("Closed"));
+            else if (allDone) tableLabel.append($("<span/>").addClass("badge text-bg-warning").text("Ready to close"));
             let playerTable = $("<table/>").addClass("table table-sm table-bordered mb-0");
             let thead = $("<thead/>").append(
                 $("<tr/>").append(
@@ -1251,79 +1365,95 @@ function callbackRoundSummaryReadOnly(data) {
                 )
             );
             let tbody = $("<tbody/>");
-            let allDone = players.every(p => p.pool <= 0);
             $.each(players, function(i, p) {
                 let gwBadge = p.gw ? $("<span/>").addClass("badge text-bg-success").text("GW") : "";
                 tbody.append($("<tr/>").append(
                     $("<td/>").text(p.name),
-                    $("<td/>").text(p.pool),
+                    $("<td/>").text(open ? p.pool : "–"),
                     $("<td/>").text(p.vp),
                     $("<td/>").append(gwBadge)
                 ));
             });
             playerTable.append(thead, tbody);
             let cardBody = $("<div/>").addClass("card p-2").append(tableLabel, playerTable);
-            if (allDone) {
-                let closeBtn = $("<button/>")
+            if (open && !allDone && status === "FINALISING") {
+                cardBody.append($("<button/>")
+                    .addClass("btn btn-sm btn-outline-warning mt-2 w-100")
+                    .text("Time Out")
+                    .on("click", function() { timeoutTournamentTable(tourName, round, table); }));
+            }
+            if (open && allDone) {
+                cardBody.append($("<button/>")
                     .addClass("btn btn-sm btn-outline-danger mt-2 w-100")
                     .text("Close Table")
-                    .on("click", (function(r, t) {
-                        return function() {
-                            if (!confirm("Close table and record VP/GW results?")) return;
-                            DS.closeTableGame(tourName, r, t, {
-                                callback: function(ok) {
-                                    if (ok) DS.getRoundSummary(tourName, {callback: callbackRoundSummaryReadOnly, errorHandler: errorhandler});
-                                    else alert("Could not close table — game may already be closed.");
-                                },
-                                errorHandler: errorhandler
-                            });
-                        };
-                    })(round, table));
-                cardBody.append(closeBtn);
+                    .on("click", function() { closeTournamentTable(tourName, round, table); }));
             }
-            let recreateBtn = $("<button/>")
-                .addClass("btn btn-sm btn-outline-danger mt-2 w-100")
-                .text("Recreate Table")
-                .on("click", (function(r, t) {
-                    return function() { openRecreateTableModal(tourName, r, t); };
-                })(round, table));
-            cardBody.append(recreateBtn);
-            let col = $("<div/>").addClass("col-lg-3 col-md-4 col-6").append(cardBody);
-            tableList.append(col);
+            if (status === "ACTIVE") {
+                cardBody.append($("<button/>")
+                    .addClass("btn btn-sm btn-outline-danger mt-2 w-100")
+                    .text("Recreate Table")
+                    .on("click", function() { openRecreateTableModal(tourName, round, table); }));
+            }
+            tableList.append($("<div/>").addClass("col-lg-3 col-md-4 col-6").append(cardBody));
         });
         tourRounds.append($("<div/>").addClass("mb-3").append(label, tableList));
+    });
+    if (status === "FINALISING") renderRoundPhaseActions(openCount);
+}
+
+function timeoutTournamentTable(tourName, round, table) {
+    if (!confirm("Time out Round " + round + " - Table " + table + "?\n\nSurviving players get ½ VP and are ousted. The table stays open so a judge can check and correct the scores before it is closed.")) return;
+    DS.timeoutTable(tourName, round, table, {
+        callback: function() {
+            showTourMessage("Round " + round + " - Table " + table + " timed out. Check the scores in the game, then close the table.", "info");
+            refreshRoundSummary();
+        },
+        errorHandler: tourActionErrorHandler
+    });
+}
+
+function closeTournamentTable(tourName, round, table) {
+    if (!confirm("Close Round " + round + " - Table " + table + " and record these VP/GW results?")) return;
+    DS.closeTableGame(tourName, round, table, {
+        callback: function() {
+            showTourMessage("Round " + round + " - Table " + table + " closed.", "success");
+            refreshRoundSummary();
+        },
+        errorHandler: tourActionErrorHandler
     });
 }
 
 function loadFinalsAdmin(name) {
-    let sel = $("#nameOfTournament");
-    if (sel.find(`option[value="${name}"]`).length === 0) {
-        sel.append($("<option>").val(name).text(name));
-    }
-    sel.val(name);
-    $("#tourTablesTitle").text(name);
-    resetTournamentManager();
-    enterTourTablesMode();
-    DS.loadFinalSeeding(name, {
-        callback: function(seeding) {
-            if (seeding && seeding.length > 0) {
-                DS.getFinalPlayers(name, {callback: loadFinalTable, errorHandler: errorhandler});
-                DS.gameAlreadyStarted(name, {callback: callbackSaveButton, errorHandler: errorhandler});
-                $("#saveFinal").removeClass("d-none");
-            } else {
-                showFinalistSelection(name);
-            }
+    openAdminTournament(name, "FINALS");
+    DS.getFinals(name, {
+        callback: function(finals) {
+            DS.gameAlreadyStarted(name, {
+                callback: function(started) {
+                    if (!finals.seeding || finals.seeding.length === 0) {
+                        showFinalistSelection(name, []);
+                    } else if (started) {
+                        showFinalInProgress(name, finals);
+                    } else {
+                        showFinalPreparation(name, finals);
+                    }
+                },
+                errorHandler: tourActionErrorHandler
+            });
         },
-        errorHandler: errorhandler
+        errorHandler: tourActionErrorHandler
     });
 }
 
-function showFinalistSelection(tourName) {
+function showFinalistSelection(tourName, preselected) {
+    $("#tourPhaseActions").empty();
+    $("#saveFinal").addClass("d-none");
+    $("#tourFinal").addClass("d-none");
+    $("#finalSeeding").empty();
     DS.getStandings(tourName, {
         callback: function(standings) {
             let tourRounds = $("#tourRounds");
             tourRounds.empty();
-            let heading = $("<p/>").addClass("mb-2").text("Select 5 players for the finals:");
+            let heading = $("<p/>").addClass("mb-2").text("Select 5 players for the finals. They are seeded in standings order; you can adjust the seed order next.");
             let playerList = $("<div/>").attr("id", "finalistCheckboxes").addClass("mb-3");
             $.each(standings, function(i, s) {
                 let id = "finalist-" + i;
@@ -1331,27 +1461,192 @@ function showFinalistSelection(tourName) {
                     + (s.vekn ? " (" + s.vekn + ")" : "")
                     + " — " + s.gw + " GW, " + s.vp + " VP";
                 let row = $("<div/>").addClass("form-check")
-                    .append($("<input/>").addClass("form-check-input finalist-check").attr({type:"checkbox", id, value: s.player}))
+                    .append($("<input/>").addClass("form-check-input finalist-check").attr({type: "checkbox", id, value: s.player})
+                        .prop("checked", (preselected || []).includes(s.player)))
                     .append($("<label/>").addClass("form-check-label").attr("for", id).text(labelText));
                 playerList.append(row);
             });
-            let saveBtn = $("<button/>").addClass("btn btn-success btn-sm").text("Save Finals Selection")
+            let saveBtn = $("<button/>").addClass("btn btn-success btn-sm").text("Save Finalists")
                 .on("click", function() {
                     let selected = [];
                     $(".finalist-check:checked").each(function() { selected.push($(this).val()); });
                     if (selected.length !== 5) {
-                        alert("Please select exactly 5 players for the finals.");
+                        showTourMessage("Select exactly 5 players for the finals.", "warning");
                         return;
                     }
                     DS.saveFinal(tourName, selected, {
                         callback: function() { loadFinalsAdmin(tourName); },
-                        errorHandler: errorhandler
+                        errorHandler: tourActionErrorHandler
                     });
                 });
             tourRounds.append(heading, playerList, saveBtn);
         },
-        errorHandler: errorhandler
+        errorHandler: tourActionErrorHandler
     });
+}
+
+/** Sortable seed order (best seed first). It decides a tied final, so it can be corrected until the final is closed. */
+function renderSeedOrder(name, seeding, note) {
+    let list = $("<ol/>").addClass("list-group list-group-numbered").attr("id", "finalSeedOrder");
+    seeding.forEach(function(player) {
+        list.append($("<li/>").addClass("list-group-item d-flex justify-content-between align-items-center")
+            .attr("data-player", player)
+            .append($("<span/>").addClass("ms-2 me-auto").text(player))
+            .append("<i class='bi bi-grip-vertical'></i>"));
+    });
+    list.sortable({handle: ".bi-grip-vertical"});
+    let save = $("<button/>").addClass("btn btn-sm btn-outline-secondary").text("Save Seed Order")
+        .on("click", function() {
+            let order = list.children("li").map(function() { return $(this).attr("data-player"); }).get();
+            DS.saveFinal(name, order, {
+                callback: function() { showTourMessage("Seed order saved.", "success"); },
+                errorHandler: tourActionErrorHandler
+            });
+        });
+    let header = $("<div/>").addClass("card-header d-flex justify-content-between align-items-center")
+        .append($("<span/>").addClass("fw-semibold").text("Seed order"), save);
+    let body = $("<div/>").addClass("card-body p-2")
+        .append($("<p/>").addClass("small text-muted mb-2").text(note), list);
+    return $("<div/>").addClass("card mb-2").append(header, body);
+}
+
+function showFinalPreparation(name, finals) {
+    $("#tourPhaseActions").empty().append(
+        $("<button/>").addClass("btn btn-sm btn-outline-secondary").text("Change Finalists")
+            .on("click", function() { showFinalistSelection(name, finals.seeding); }));
+    $("#tourRounds").empty().append(renderSeedOrder(name, finals.seeding,
+        "Best seed first. A tied final goes to the better seed."));
+    $("#saveFinal").removeClass("d-none");
+    DS.getFinalSeating(name, {callback: loadFinalTable, errorHandler: tourActionErrorHandler});
+}
+
+function showFinalInProgress(name, finals) {
+    $("#finalStartedMsg").removeClass("d-none");
+    $("#tourPhaseActions").empty().append(
+        $("<button/>").addClass("btn btn-sm btn-danger").text("Close Final")
+            .on("click", function() { closeTournamentFinal(name); }));
+    let tourRounds = $("#tourRounds").empty();
+    let summary = $("<div/>").addClass("card mb-2");
+    tourRounds.append(summary, renderSeedOrder(name, finals.seeding,
+        "Correct the seed order if needed: it decides a tied final."));
+    DS.getFinalSummary(name, {
+        callback: function(players) {
+            let tbody = $("<tbody/>");
+            $.each(players, function(i, p) {
+                let seed = finals.seeding.indexOf(p.name) + 1;
+                tbody.append($("<tr/>").append(
+                    $("<td/>").text(i + 1),
+                    $("<td/>").text(p.name),
+                    $("<td/>").text(seed > 0 ? seed : "–"),
+                    $("<td/>").text(p.pool),
+                    $("<td/>").text(p.vp),
+                    $("<td/>").append(p.gw ? $("<span/>").addClass("badge text-bg-success").text("Leading") : "")
+                ));
+            });
+            let table = $("<table/>").addClass("table table-sm table-bordered mb-0").append(
+                $("<thead/>").append($("<tr/>").append(
+                    $("<th/>").text("Seat"), $("<th/>").text("Player"), $("<th/>").text("Seed"),
+                    $("<th/>").text("Pool"), $("<th/>").text("VP"), $("<th/>").text(""))),
+                tbody);
+            summary.append(
+                $("<div/>").addClass("card-header fw-semibold").text("Final table"),
+                $("<div/>").addClass("card-body p-2").append(
+                    $("<p/>").addClass("small text-muted mb-2").text("Live from the game. Closing the final records these VP; the leader wins."),
+                    table));
+        },
+        errorHandler: tourActionErrorHandler
+    });
+}
+
+function closeTournamentFinal(name) {
+    if (!confirm("Close the final for \"" + name + "\"?\n\nThe VP currently in the game are recorded and the winner decided: most VP, a tie going to the better seed. This cannot be undone.")) return;
+    DS.closeFinal(name, {
+        callback: function() {
+            setAdminListStatus(name, "COMPLETE");
+            loadCompleteAdmin(name);
+        },
+        errorHandler: tourActionErrorHandler
+    });
+}
+
+function loadCompleteAdmin(name) {
+    openAdminTournament(name, "COMPLETE");
+    let tourRounds = $("#tourRounds");
+    DS.getFinals(name, {
+        callback: function(finals) {
+            DS.getStandings(name, {
+                callback: function(standings) {
+                    tourRounds.empty().append(renderFinalResult(finals), renderStandings(standings), renderCleanup(name));
+                },
+                errorHandler: tourActionErrorHandler
+            });
+        },
+        errorHandler: tourActionErrorHandler
+    });
+}
+
+function renderFinalResult(finals) {
+    let card = $("<div/>").addClass("card mb-2").append($("<div/>").addClass("card-header fw-semibold").text("Final"));
+    let body = $("<div/>").addClass("card-body p-2");
+    if (!finals.results || finals.results.length === 0) {
+        body.append($("<p/>").addClass("small text-muted mb-0").text("No final result recorded."));
+    } else {
+        let tbody = $("<tbody/>");
+        $.each(finals.results, function(i, r) {
+            let seed = (finals.seeding || []).indexOf(r.name) + 1;
+            tbody.append($("<tr/>").append(
+                $("<td/>").text(r.name),
+                $("<td/>").text(seed > 0 ? seed : "–"),
+                $("<td/>").text(r.vp),
+                $("<td/>").append(r.gw ? $("<span/>").addClass("badge text-bg-success").text("Winner") : "")));
+        });
+        body.append($("<table/>").addClass("table table-sm table-bordered mb-0").append(
+            $("<thead/>").append($("<tr/>").append($("<th/>").text("Player"), $("<th/>").text("Seed"), $("<th/>").text("VP"), $("<th/>").text(""))),
+            tbody));
+    }
+    return card.append(body);
+}
+
+function renderStandings(standings) {
+    let tbody = $("<tbody/>");
+    $.each(standings, function(i, s) {
+        tbody.append($("<tr/>").append(
+            $("<td/>").text(s.rank), $("<td/>").text(s.player), $("<td/>").text(s.gw), $("<td/>").text(s.vp)));
+    });
+    return $("<div/>").addClass("card mb-2").append(
+        $("<div/>").addClass("card-header fw-semibold").text("Standings"),
+        $("<div/>").addClass("card-body p-2").append($("<table/>").addClass("table table-sm table-bordered mb-0").append(
+            $("<thead/>").append($("<tr/>").append($("<th/>").text("Rank"), $("<th/>").text("Player"), $("<th/>").text("GW"), $("<th/>").text("VP"))),
+            tbody)));
+}
+
+function renderCleanup(name) {
+    let input = $("<input/>").attr({type: "text", autocomplete: "off", id: "cleanupConfirm"}).addClass("form-control form-control-sm");
+    let button = $("<button/>").addClass("btn btn-sm btn-danger mt-2").text("Clean Up Tournament").prop("disabled", true);
+    input.on("input", function() { button.prop("disabled", $(this).val() !== name); });
+    button.on("click", function() {
+        button.prop("disabled", true);
+        DS.cleanupTournament(name, {
+            callback: function() {
+                $('#tournamentAdminList .tournament-admin-entry').filter(function() { return $(this).attr('data-name') === name; }).remove();
+                $("#nameOfTournament option").filter(function() { return $(this).val() === name; }).remove();
+                $("#tourRounds").empty();
+                $("#tourPhaseActions").empty();
+                $("#tourTablesTitle").text(name);
+                showTourMessage("\"" + name + "\" has been archived and removed.", "success");
+            },
+            errorHandler: function(err) {
+                button.prop("disabled", false);
+                tourActionErrorHandler(err);
+            }
+        });
+    });
+    return $("<div/>").addClass("card border-danger mb-2").append(
+        $("<div/>").addClass("card-header fw-semibold text-danger").text("Clean up"),
+        $("<div/>").addClass("card-body p-2").append(
+            $("<p/>").addClass("small mb-2").text("Writes an archive of the tournament (definition, seating, results, standings, decks and game history), then removes the tournament, its deck files and any game left over. This cannot be undone."),
+            $("<label/>").addClass("form-label small").attr("for", "cleanupConfirm").append("Type ", $("<code/>").text(name), " to confirm:"),
+            input, button));
 }
 
 function createTable(round) {
@@ -1502,6 +1797,9 @@ function resetTournamentManager() {
     $("#saveFinal").addClass("d-none");
     $("#finalStartedMsg").addClass("d-none");
     $("#tourFinal").addClass("d-none");
+    $("#tourPhaseActions").empty();
+    $("#tourPhaseMsg").addClass("d-none").text("");
+    $("#finalSeeding").empty();
 }
 
 function downloadCurrentTables() {
@@ -1571,8 +1869,6 @@ function loadFinalTable(data) {
         listItem.disableSelection();
         final.append(listItem);
     });
-    let tournamentSelected = $("#nameOfTournament option:selected").text();
-    DS.getFinalDelta(tournamentSelected, {callback: callbackFinal, errorHandler: errorhandler});
 }
 
 function showTablesReadOnly(tourName) {
@@ -1654,28 +1950,6 @@ function createCsvDownloadLink(data, filename = 'export.csv') {
     URL.revokeObjectURL(url);
 }
 
-function callbackFinal(data) {
-    let players = $("#finalPlayers").css({"--bs-columns": "4", "--bs-gap": "0.5rem"});
-    players.empty();
-    players.sortable({
-        connectWith: ".sortableFinal",
-        handle: ".bi-grip-vertical",
-        dropOnEmpty: true});
-    $.each(data, function(index, reg) {
-        let playerSpan = $("<span/>").attr("data-player", reg.player).text(reg.player);
-        let veknSpan = $("<span/>").addClass("fw-bold").text(reg.vekn);
-        let playerDiv = $("<div/>").addClass("d-flex flex-column").append(playerSpan, veknSpan);
-        let listItem = $("<li/>")
-            .addClass("border rounded p-2 border-secondary d-flex justify-content-between align-items-center")
-            .append(playerDiv)
-            .append("<i class='bi bi-grip-vertical'></i>");
-        listItem.disableSelection();
-        players.append(listItem);
-    });
-
-    $("#tourFinal").removeClass("d-none");
-}
-
 function callbackSaveButton(isStarted) {
     if(isStarted) {
         $("#finalStartedMsg").removeClass("d-none");
@@ -1691,9 +1965,7 @@ function createTournamentTables() {
         errorDiv.addClass("d-none");
         DS.createTournamentTables(tournamentSelected, {
             callback: function() {
-                let item = $('#tournamentAdminList .tournament-admin-entry[data-name="' + tournamentSelected + '"]');
-                item.attr('data-status', 'ACTIVE');
-                item.find('.badge').removeClass('text-bg-secondary').addClass('text-bg-success').text('Active');
+                setAdminListStatus(tournamentSelected, 'ACTIVE');
                 resetTournamentManager();
             },
             errorHandler: function(msg) {
@@ -1878,6 +2150,9 @@ function showFinalsTournamentDetail(tournament) {
                 .append($("<span/>").text(player))
         );
     });
+    let seating = tournament.finalsSeating || [];
+    $("#finalsSeatingInfo").toggleClass("d-none", seating.length === 0)
+        .text(seating.length ? "Table seating: " + seating.join(", ") : "");
 
     $("#finalsTourDetail").removeClass("d-none");
 }

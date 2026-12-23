@@ -3,7 +3,7 @@ package net.deckserver.rest;
 import net.deckserver.JolAdmin;
 import net.deckserver.game.GameOutcome;
 import net.deckserver.game.enums.GameFormat;
-import net.deckserver.game.enums.GameStatus;
+import net.deckserver.game.enums.TournamentStatus;
 import net.deckserver.game.enums.TournamentFormat;
 import net.deckserver.services.DeckService;
 import net.deckserver.services.GameService;
@@ -47,11 +47,11 @@ public class TournamentResource extends BaseResource {
                 current = TournamentService.getTournament(originalName);
             }
 
-            GameStatus existingStatus = Optional.ofNullable(current)
+            TournamentStatus existingStatus = Optional.ofNullable(current)
                     .map(TournamentDefinition::getStatus)
-                    .orElse(GameStatus.EDIT);
+                    .orElse(TournamentStatus.EDIT);
             String lookupName = (current != null && isRename) ? originalName : body.tourName();
-            if (current != null && existingStatus == GameStatus.STARTING) {
+            if (current != null && existingStatus == TournamentStatus.STARTING) {
                 GameFormat newFormat = GameFormat.from(body.gameFormat());
                 if (!newFormat.equals(current.getDeckFormat())) {
                     TournamentService.clearRegistrations(lookupName);
@@ -104,11 +104,56 @@ public class TournamentResource extends BaseResource {
     @Path("{name}/publish")
     public boolean publishTournament(@PathParam("name") String tourName) {
         if (!JolAdmin.isTournamentAdmin(username())) return false;
-        TournamentDefinition def = TournamentService.getTournament(tourName);
-        if (def == null || !def.getStatus().equals(GameStatus.EDIT)) return false;
-        TournamentService.setTournamentStatus(tourName, GameStatus.STARTING);
-        TournamentService.save();
-        return true;
+        try {
+            TournamentService.publish(tourName);
+            return true;
+        } catch (IllegalStateException e) {
+            log.warn("Publish refused: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /** ACTIVE → FINALISING: play has ended, the remaining round tables are timed out and closed. */
+    @POST
+    @Path("{name}/end-play")
+    public Response endPlay(@PathParam("name") String tourName) {
+        return adminAction(() -> TournamentService.endPlay(tourName));
+    }
+
+    /** FINALISING → FINALS: refused while any round table is still open. */
+    @POST
+    @Path("{name}/start-finals")
+    public Response startFinals(@PathParam("name") String tourName) {
+        return adminAction(() -> TournamentService.startFinals(tourName));
+    }
+
+    /** Round tables not closed yet. */
+    @GET
+    @Path("{name}/open-tables")
+    public List<String> openTables(@PathParam("name") String tourName) {
+        return TournamentService.openRoundGames(tourName);
+    }
+
+    /**
+     * Runs a tournament-admin action: 403 for anyone else, 204 when done, 400 with the reason when
+     * the tournament's status or state does not allow it.
+     */
+    private Response adminAction(TournamentAction action) {
+        if (!JolAdmin.isTournamentAdmin(username())) return Response.status(Response.Status.FORBIDDEN).build();
+        try {
+            action.run();
+            return Response.noContent().build();
+        } catch (IllegalStateException | IOException e) {
+            return Response.status(Response.Status.BAD_REQUEST).entity(e.getMessage()).type(MediaType.TEXT_PLAIN).build();
+        } catch (Exception e) {
+            log.error("Tournament admin action failed", e);
+            return Response.serverError().entity("Tournament action failed: " + e.getMessage()).type(MediaType.TEXT_PLAIN).build();
+        }
+    }
+
+    @FunctionalInterface
+    private interface TournamentAction {
+        void run() throws IOException;
     }
 
     /** Round summary with live pool data for the read-only active view */
@@ -121,10 +166,13 @@ public class TournamentResource extends BaseResource {
         def.getRounds().forEach((round, tables) -> {
             Map<Integer, List<PlayerRoundSummary>> tableMap = new HashMap<>();
             tables.forEach((table, players) -> {
-                String gameName = String.format("%s: Round %d - Table %d", tourName, round, table);
+                String gameName = TournamentService.roundTableName(tourName, round, table);
                 JolGame game = null;
-                try { game = GameService.getGameByName(gameName); } catch (Exception ignored) {}
+                if (GameService.get(gameName) != null) {
+                    try { game = GameService.getGameByName(gameName); } catch (Exception ignored) {}
+                }
                 JolGame finalGame = game;
+                boolean open = game != null;
                 List<PlayerRoundSummary> summaries = players.stream()
                         .map(tp -> {
                             int pool = 30;
@@ -133,7 +181,7 @@ public class TournamentResource extends BaseResource {
                                 try { pool = finalGame.getPool(tp.getName()); } catch (Exception ignored) {}
                                 try { vp = (float) finalGame.getVictoryPoints(tp.getName()); } catch (Exception ignored) {}
                             }
-                            return new PlayerRoundSummary(tp.getName(), vp, tp.isGw(), pool);
+                            return new PlayerRoundSummary(tp.getName(), vp, tp.isGw(), open ? pool : 0, open);
                         })
                         .collect(Collectors.toList());
                 tableMap.put(table, summaries);
@@ -143,49 +191,27 @@ public class TournamentResource extends BaseResource {
         return result;
     }
 
-    /** Close a finished table game, snapshot live VP/GW into tournament data, then end the game. */
+    /** Close a finished table (every player out of pool): records VP/GW on the seating, then ends the game. */
     @POST
     @Path("{name}/round/{round}/table/{table}/close")
-    public boolean closeTableGame(
+    public Response closeTableGame(
             @PathParam("name") String tourName,
             @PathParam("round") int round,
             @PathParam("table") int table) {
-        if (!JolAdmin.isTournamentAdmin(username())) return false;
-        TournamentDefinition def = TournamentService.getTournament(tourName);
-        if (def == null) return false;
+        return adminAction(() -> TournamentService.closeTable(tourName, round, table));
+    }
 
-        String gameName = String.format("%s: Round %d - Table %d", tourName, round, table);
-        JolGame game = null;
-        try { game = GameService.getGameByName(gameName); } catch (Exception ignored) {}
-        if (game == null) return false;
-
-        List<TournamentPlayer> players = def.getPlayers(round, table);
-        if (players == null || players.isEmpty()) return false;
-
-        // Guard: only close when every player is at 0 pool
-        final JolGame g = game;
-        boolean allDone = players.stream().allMatch(tp -> {
-            try { return g.getPool(tp.getName()) <= 0; } catch (Exception ignored) { return true; }
-        });
-        if (!allDone) return false;
-
-        // Snapshot live VP, then derive the game win with the shared rule (see GameOutcome).
-        Map<String, Double> vpByPlayer = new LinkedHashMap<>();
-        for (TournamentPlayer tp : players) {
-            double vp;
-            try { vp = g.getVictoryPoints(tp.getName()); } catch (Exception ignored) { vp = tp.getVp(); }
-            vpByPlayer.put(tp.getName(), vp);
-        }
-        String finalGwWinner = GameOutcome.gameWinner(vpByPlayer).orElse(null);
-        for (TournamentPlayer tp : players) {
-            tp.setVp(vpByPlayer.get(tp.getName()).floatValue());
-            tp.setGw(tp.getName().equals(finalGwWinner));
-        }
-        TournamentService.save();
-
-        // End game via standard flow (also writes GameHistory)
-        JolAdmin.endGame(gameName, true);
-        return true;
+    /**
+     * FINALISING only: times out a table - survivors get ½ VP and are ousted. The table stays open
+     * so a judge can check and correct the scores before it is closed.
+     */
+    @POST
+    @Path("{name}/round/{round}/table/{table}/timeout")
+    public Response timeoutTable(
+            @PathParam("name") String tourName,
+            @PathParam("round") int round,
+            @PathParam("table") int table) {
+        return adminAction(() -> TournamentService.timeoutTable(tourName, round, table));
     }
 
     /**
@@ -284,10 +310,11 @@ public class TournamentResource extends BaseResource {
             });
             config.put(round, tables);
         });
-        TournamentDefinition tournament = TournamentService.getTournament(tourName);
-        if (tournament == null) return;
-        tournament.setRounds(config);
-        TournamentService.save();
+        try {
+            TournamentService.saveRounds(tourName, config);
+        } catch (IllegalStateException e) {
+            throw new WebApplicationException(Response.status(Response.Status.BAD_REQUEST).entity(e.getMessage()).type(MediaType.TEXT_PLAIN).build());
+        }
     }
 
     /** Replaces DS.importTables() */
@@ -298,7 +325,7 @@ public class TournamentResource extends BaseResource {
         try {
             TournamentService.importRoundsFromCsv(tourName, body.csvData());
             return Response.noContent().build();
-        } catch (IOException e) {
+        } catch (IOException | IllegalStateException e) {
             return Response.status(Response.Status.BAD_REQUEST).entity(e.getMessage()).build();
         } catch (Exception e) {
             log.error("Unexpected error importing tournament tables for {}", tourName, e);
@@ -306,35 +333,76 @@ public class TournamentResource extends BaseResource {
         }
     }
 
-    /** Replaces DS.createFinalTable() */
+    /** FINALS: starts the final table in the saved seating order. */
     @POST
     @Path("{name}/final")
-    public void createFinalTable(@PathParam("name") String tourName) {
-        if (!JolAdmin.isTournamentAdmin(username())) return;
-        TournamentService.createFinal(tourName);
+    public Response createFinalTable(@PathParam("name") String tourName) {
+        return adminAction(() -> TournamentService.createFinal(tourName));
     }
 
-    /** Replaces DS.setFinalSeeding() */
-    @PUT
-    @Path("{name}/seeding")
-    public void setFinalSeeding(@PathParam("name") String tourName, List<String> seeding) {
-        if (!JolAdmin.isTournamentAdmin(username())) return;
-        TournamentService.getTournament(tourName).getFinals().setSeeding(seeding);
+    /** FINALS → COMPLETE: records the final's results and winner (ties go to the best seed), then ends it. */
+    @POST
+    @Path("{name}/final/close")
+    public Response closeFinal(@PathParam("name") String tourName) {
+        return adminAction(() -> TournamentService.closeFinal(tourName));
     }
 
-    /** Replaces DS.loadFinalSeeding() */
+    /** Finalists in seed order (best seed first). */
     @GET
     @Path("{name}/seeding")
     public List<String> loadFinalSeeding(@PathParam("name") String tourName) {
         return TournamentService.getTournament(tourName).getFinals().getSeeding();
     }
 
-    /** Replaces DS.closeTournament() */
+    /** Seeding, seating, and - once the final is closed - results and winner. */
+    @GET
+    @Path("{name}/finals")
+    public TournamentFinals getFinals(@PathParam("name") String tourName) {
+        return TournamentService.getTournament(tourName).getFinals();
+    }
+
+    /**
+     * The final table as it stands, in seating order: live VP and pool while it is open, and
+     * {@code gw} marking who would win if it were closed now (most VP, a tie going to the better seed).
+     */
+    @GET
+    @Path("{name}/final-summary")
+    public List<PlayerRoundSummary> getFinalSummary(@PathParam("name") String tourName) {
+        TournamentFinals finals = TournamentService.getTournament(tourName).getFinals();
+        String gameName = TournamentService.finalTableName(tourName);
+        if (GameService.get(gameName) == null) return List.of();
+        JolGame game = GameService.getGameByName(gameName);
+        List<String> seating = finals.getSeating().isEmpty() ? finals.getSeeding() : finals.getSeating();
+        Map<String, Double> vpByPlayer = new LinkedHashMap<>();
+        seating.forEach(player -> vpByPlayer.put(player, game.getVictoryPoints(player)));
+        String leader = GameOutcome.finalWinner(vpByPlayer, finals.getSeeding()).orElse(null);
+        return seating.stream()
+                .map(player -> new PlayerRoundSummary(player, vpByPlayer.get(player).floatValue(),
+                        player.equals(leader), game.getPool(player), true))
+                .toList();
+    }
+
+    /** Finalists in seating order, as registrations; the seed order until a seating is saved. */
+    @GET
+    @Path("{name}/final-seating")
+    public List<TournamentRegistration> getFinalSeating(@PathParam("name") String tourName) {
+        TournamentFinals finals = TournamentService.getTournament(tourName).getFinals();
+        List<String> order = finals.getSeating().isEmpty() ? finals.getSeeding() : finals.getSeating();
+        return asRegistrations(tourName, order);
+    }
+
+    /** Saves the order the finalists sit at the final table. */
+    @PUT
+    @Path("{name}/final-seating")
+    public Response saveFinalSeating(@PathParam("name") String tourName, List<String> seating) {
+        return adminAction(() -> TournamentService.setFinalSeating(tourName, seating));
+    }
+
+    /** COMPLETE: writes the archive, then removes the tournament, its decks and any game left over. */
     @POST
-    @Path("{name}/close")
-    public void closeTournament(@PathParam("name") String tourName) {
-        if (!JolAdmin.isTournamentAdmin(username())) return;
-        TournamentService.setTournamentStatus(tourName, GameStatus.CLOSED);
+    @Path("{name}/cleanup")
+    public Response cleanupTournament(@PathParam("name") String tourName) {
+        return adminAction(() -> TournamentService.cleanup(tourName));
     }
 
     /** Replaces DS.joinTournament() */
@@ -370,36 +438,33 @@ public class TournamentResource extends BaseResource {
     /** Replaces DS.resetTables() */
     @DELETE
     @Path("{name}/rounds")
-    public void resetTables(@PathParam("name") String tourName) {
-        if (!JolAdmin.isTournamentAdmin(username())) return;
-        TournamentService.getTournament(tourName).resetRounds();
+    public Response resetTables(@PathParam("name") String tourName) {
+        return adminAction(() -> TournamentService.resetRounds(tourName));
     }
 
-    /** Replaces DS.getFinalPlayers() */
+    /** Finalists in seed order, as registrations. */
     @GET
     @Path("{name}/final-players")
     public List<TournamentRegistration> getFinalPlayers(@PathParam("name") String tourName) {
-        List<TournamentRegistration> tournamentPlayers = getTournamentPlayers(tourName);
-        List<String> seeding = TournamentService.getTournament(tourName).getFinals().getSeeding();
-        return seeding.stream()
-                .map(name -> tournamentPlayers.stream()
+        return asRegistrations(tourName, TournamentService.getTournament(tourName).getFinals().getSeeding());
+    }
+
+    /** Saves the finalists in seed order. Once the final has started, only their order can change. */
+    @PUT
+    @Path("{name}/final-players")
+    public Response saveFinal(@PathParam("name") String tourName, List<String> players) {
+        return adminAction(() -> TournamentService.setFinalists(tourName, players));
+    }
+
+    private List<TournamentRegistration> asRegistrations(String tourName, List<String> players) {
+        List<TournamentRegistration> registrations = getTournamentPlayers(tourName);
+        return players.stream()
+                .map(name -> registrations.stream()
                         .filter(p -> Objects.equals(p.getPlayer(), name))
                         .findFirst()
                         .orElse(null))
                 .filter(Objects::nonNull)
                 .collect(Collectors.toList());
-    }
-
-    /** Replaces DS.saveFinal() */
-    @PUT
-    @Path("{name}/final-players")
-    public void saveFinal(@PathParam("name") String tourName, List<String> players) {
-        if (!JolAdmin.isTournamentAdmin(username())) return;
-        if (!GameService.existsGame(String.format("%s: Final Table", tourName))) {
-            TournamentFinals finals = new TournamentFinals();
-            finals.setSeeding(players);
-            TournamentService.getTournament(tourName).setFinals(finals);
-        }
     }
 
     /** Replaces DS.getRegDelta() */
@@ -459,19 +524,14 @@ public class TournamentResource extends BaseResource {
     @GET
     @Path("{name}/status")
     public boolean tournamentAlreadyActive(@PathParam("name") String tourName) {
-        return TournamentService.getTournament(tourName).getStatus().equals(GameStatus.ACTIVE);
+        return TournamentService.getTournament(tourName).getStatus() == TournamentStatus.ACTIVE;
     }
 
     /** Replaces DS.gameAlreadyStarted() */
     @GET
     @Path("{name}/game-started")
     public boolean gameAlreadyStarted(@PathParam("name") String tourName) {
-        try {
-            GameService.getGameByName(tourName);
-        } catch (NullPointerException ex) {
-            return false;
-        }
-        return true;
+        return GameService.get(TournamentService.finalTableName(tourName)) != null;
     }
 
     /** Replaces DS.getTournamentRounds() */
@@ -481,47 +541,14 @@ public class TournamentResource extends BaseResource {
         return IntStream.range(1, TournamentService.getTournament(tourName).getNumberOfRounds() + 1).toArray();
     }
 
-    /** Aggregated standings for finalist selection: VP and GW totalled across all rounds, competition-ranked. */
+    /**
+     * Standings for finalist selection: GW then VP totalled across all rounds, competition-ranked.
+     * Tables closed before results were recorded on the tournament are read from game history.
+     */
     @GET
     @Path("{name}/standings")
-    public List<PlayerStanding> getStandings(@PathParam("name") String tourName) {
-        TournamentDefinition def = TournamentService.getTournament(tourName);
-        if (def == null || def.getRounds() == null || def.getRounds().isEmpty()) return List.of();
-
-        Map<String, Float> vpTotals = new LinkedHashMap<>();
-        Map<String, Integer> gwCounts = new LinkedHashMap<>();
-
-        def.getRegistrations().forEach(reg -> {
-            vpTotals.put(reg.getPlayer(), 0f);
-            gwCounts.put(reg.getPlayer(), 0);
-        });
-        def.getRounds().values().forEach(tables -> tables.values().forEach(players -> players.forEach(tp -> {
-            vpTotals.merge(tp.getName(), tp.getVp(), Float::sum);
-            if (tp.isGw()) gwCounts.merge(tp.getName(), 1, Integer::sum);
-        })));
-
-        Map<String, String> veknByPlayer = def.getRegistrations().stream()
-                .collect(Collectors.toMap(TournamentRegistration::getPlayer, r -> r.getVekn() != null ? r.getVekn() : "", (a, b) -> a));
-
-        List<String> sorted = new ArrayList<>(vpTotals.keySet());
-        sorted.sort(Comparator
-                .<String>comparingInt(p -> -gwCounts.getOrDefault(p, 0))
-                .thenComparingDouble(p -> -vpTotals.getOrDefault(p, 0f)));
-
-        List<PlayerStanding> standings = new ArrayList<>();
-        int rank = 1;
-        for (int i = 0; i < sorted.size(); i++) {
-            if (i > 0) {
-                String prev = sorted.get(i - 1), curr = sorted.get(i);
-                boolean sameTier = gwCounts.getOrDefault(prev, 0).equals(gwCounts.getOrDefault(curr, 0))
-                        && Float.compare(vpTotals.getOrDefault(prev, 0f), vpTotals.getOrDefault(curr, 0f)) == 0;
-                if (!sameTier) rank = i + 1;
-            }
-            String player = sorted.get(i);
-            standings.add(new PlayerStanding(player, veknByPlayer.getOrDefault(player, ""),
-                    gwCounts.getOrDefault(player, 0), vpTotals.getOrDefault(player, 0f), rank));
-        }
-        return standings;
+    public List<TournamentStanding> getStandings(@PathParam("name") String tourName) {
+        return TournamentService.getStandings(tourName);
     }
 
     public record CreateTournamentRequest(String tourName, String regStart, String regEnd, String playStart,
@@ -531,6 +558,5 @@ public class TournamentResource extends BaseResource {
     public record ImportTablesRequest(String csvData) {}
     public record RecreateTableRequest(String csvData) {}
     public record RegisterDeckRequest(String deckName) {}
-    public record PlayerRoundSummary(String name, float vp, boolean gw, int pool) {}
-    public record PlayerStanding(String player, String vekn, int gw, float vp, int rank) {}
+    public record PlayerRoundSummary(String name, float vp, boolean gw, int pool, boolean open) {}
 }
