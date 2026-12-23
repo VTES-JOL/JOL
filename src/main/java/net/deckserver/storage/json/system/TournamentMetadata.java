@@ -24,6 +24,8 @@ public class TournamentMetadata {
     private int numberOfRounds;
     private int numberOfTables;
     private List<String> finalsSeeding;
+    private List<String> finalsSeating;
+    private String finalsWinner;
     private boolean roundsConfig;
     private String status;
 
@@ -41,6 +43,8 @@ public class TournamentMetadata {
         this.numberOfRounds = definition.getNumberOfRounds();
         this.numberOfTables = definition.getNumberOfTables();
         this.finalsSeeding = definition.getFinals().getSeeding();
+        this.finalsSeating = definition.getFinals().getSeating();
+        this.finalsWinner = definition.getFinals().getWinner();
         this.roundsConfig = definition.getRounds() != null && !definition.getRounds().isEmpty();
         this.status = definition.getStatus().name();
     }

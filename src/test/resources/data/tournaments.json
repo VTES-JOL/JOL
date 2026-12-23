@@ -132,7 +132,7 @@
     "seeding" : [ "Player8", "Player1", "Player6", "Player5", "Player4" ],
     "seating" : [ ]
   },
-  "status" : "ACTIVE",
+  "status" : "FINALS",
   "rounds" : {
     "1" : {
       "1" : [ {

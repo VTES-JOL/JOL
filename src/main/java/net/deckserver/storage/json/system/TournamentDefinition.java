@@ -10,7 +10,7 @@ import lombok.Data;
 import lombok.Getter;
 import lombok.Setter;
 import net.deckserver.game.enums.GameFormat;
-import net.deckserver.game.enums.GameStatus;
+import net.deckserver.game.enums.TournamentStatus;
 import net.deckserver.game.enums.TournamentFormat;
 
 import java.time.OffsetDateTime;
@@ -37,7 +37,7 @@ public class TournamentDefinition {
     @Setter(AccessLevel.NONE)
     private Table<Integer, Integer, List<TournamentPlayer>> rounds = HashBasedTable.create();
     private TournamentFinals finals = new TournamentFinals();
-    private GameStatus status = GameStatus.EDIT;
+    private TournamentStatus status = TournamentStatus.EDIT;
 
     @JsonIgnore
     public List<TournamentPlayer> getPlayers(int round, int table) {

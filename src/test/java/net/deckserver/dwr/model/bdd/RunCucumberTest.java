@@ -4,13 +4,13 @@ import io.cucumber.core.options.Constants;
 import org.junit.jupiter.api.Disabled;
 import org.junit.platform.suite.api.ConfigurationParameter;
 import org.junit.platform.suite.api.IncludeEngines;
-import org.junit.platform.suite.api.SelectClasspathResource;
+import org.junit.platform.suite.api.SelectPackages;
 import org.junit.platform.suite.api.Suite;
 import org.junitpioneer.jupiter.SetEnvironmentVariable;
 
 @Suite
 @IncludeEngines("cucumber")
-@SelectClasspathResource("features/do-command")
+@SelectPackages("features.do-command")
 @ConfigurationParameter(key = Constants.GLUE_PROPERTY_NAME, value = "net.deckserver.dwr.model.bdd")
 @ConfigurationParameter(key = Constants.PLUGIN_PROPERTY_NAME, value = "pretty")
 @SetEnvironmentVariable(key = "JOL_DATA", value = "src/test/resources/data")

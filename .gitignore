@@ -25,3 +25,6 @@ aws/*
 
 # Certs
 *.pem
+
+nginx/dev-keystore.p12
+.env
