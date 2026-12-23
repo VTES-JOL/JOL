@@ -3,6 +3,7 @@ package net.deckserver.game;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -79,5 +80,28 @@ class GameOutcomeTest {
     @Test
     void negativeVictoryPointTotalIsImplausible() {
         assertThat(GameOutcome.isPlausibleVictoryPointTotal(5, -0.5), is(false));
+    }
+
+    @Test
+    void finalGoesToMostVictoryPointsEvenBelowTheGameWinThreshold() {
+        assertThat(GameOutcome.finalWinner(vps("A", 1.5, "B", 1.0, "C", 0.0), List.of("C", "B", "A")).orElse(null), is("A"));
+    }
+
+    @Test
+    void tiedFinalGoesToTheBestSeed() {
+        // Aggressive Corpse: gattsu and acbishop tied on 2 VP, so the better seed wins
+        Map<String, Double> result = vps("preston", 1.0, "kombainas", 0.0, "gattsu", 2.0, "acbishop", 2.0, "Vox", 0.0);
+        assertThat(GameOutcome.finalWinner(result, List.of("Vox", "acbishop", "preston", "kombainas", "gattsu")).orElse(null), is("acbishop"));
+        assertThat(GameOutcome.finalWinner(result, List.of("gattsu", "kombainas", "preston", "Vox", "acbishop")).orElse(null), is("gattsu"));
+    }
+
+    @Test
+    void finalWithNoPointsScoredGoesToTheTopSeed() {
+        assertThat(GameOutcome.finalWinner(vps("A", 0.0, "B", 0.0), List.of("B", "A")).orElse(null), is("B"));
+    }
+
+    @Test
+    void finalWithNoFinalistsHasNoWinner() {
+        assertThat(GameOutcome.finalWinner(Map.of(), List.of()).isPresent(), is(false));
     }
 }

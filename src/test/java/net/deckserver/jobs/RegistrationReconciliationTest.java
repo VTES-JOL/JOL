@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import net.deckserver.dwr.model.JolGame;
 import net.deckserver.game.enums.GameFormat;
 import net.deckserver.game.enums.GameStatus;
+import net.deckserver.game.enums.TournamentStatus;
 import net.deckserver.game.enums.TournamentFormat;
 import net.deckserver.game.enums.Visibility;
 import net.deckserver.services.GameService;
@@ -84,7 +85,7 @@ class RegistrationReconciliationTest {
         def.setFormat(TournamentFormat.SINGLE_DECK);
         def.setDeckFormat(GameFormat.STANDARD);
         def.setNumberOfRounds(1);
-        def.setStatus(GameStatus.STARTING);
+        def.setStatus(TournamentStatus.STARTING);
         OffsetDateTime now = OffsetDateTime.now();
         def.setRegistrationStart(now.minusDays(2));
         def.setRegistrationEnd(now.plusDays(1));
