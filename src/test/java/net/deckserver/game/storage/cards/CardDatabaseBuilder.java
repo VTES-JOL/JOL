@@ -159,8 +159,11 @@ public class CardDatabaseBuilder {
                 .replaceAll("[ł]", "l")
                 .replaceAll("[ñń]", "n")
                 .replaceAll("[ż]", "z")
-                .replaceAll(" ", "")
+                .replace(" ", "")
                 .replaceAll("\\W", "");
+        if (name.endsWith(", The")) {
+            name = name.replace(", The", "").replaceAll("^", "The ");
+        }
         String group = Optional.ofNullable(card.getGroup())
                 .map(s -> String.format("g%s", s.toLowerCase()))
                 .map(s -> s.equals("gany") ? "any" : s)
